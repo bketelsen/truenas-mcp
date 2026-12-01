@@ -1,14 +1,10 @@
 package cmd_test
 
 import (
-	"bufio"
+	"bytes"
 	"context"
-	"crypto/sha1"
-	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -20,30 +16,26 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const (
-	integrationAPIKey = "synthetic-integration-key"
-	websocketGUID     = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-	maxFrameSize      = 1 << 20
-)
+const integrationAPIKey = "synthetic-integration-key"
 
 // TestServeReadOnlyToolsIntegration runs the real `truenas-mcp serve` binary as a
 // subprocess and lists its tools over the MCP stdio transport. The only remote
 // peer is an ephemeral loopback TLS WebSocket that answers the login RPC, so no
 // appliance, credential or write call is involved.
 func TestServeReadOnlyToolsIntegration(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
 	defer cancel()
 
-	appliance := newMockAppliance(t)
-	bin := buildCLI(t)
+	bin := buildCLI(t, ctx)
 
 	t.Run("default is read-only", func(t *testing.T) {
-		calls := appliance.resetCalls()
+		appliance := newMockAppliance(t)
 		session, stop := connectServe(t, ctx, bin, appliance.host(), false)
-		defer stop()
+		t.Cleanup(stop)
 
 		tools := listAllTools(t, ctx, session)
 		if len(tools) == 0 {
@@ -68,13 +60,16 @@ func TestServeReadOnlyToolsIntegration(t *testing.T) {
 		if seen["truenas_dataset_delete"] {
 			t.Fatal("read-only server registered a known write tool")
 		}
-		requireOnlyLoginCalls(t, calls)
+
+		stop()
+		appliance.wait(t)
+		appliance.requireLoginOnly(t)
 	})
 
 	t.Run("explicit opt-in lists write tools", func(t *testing.T) {
-		calls := appliance.resetCalls()
+		appliance := newMockAppliance(t)
 		session, stop := connectServe(t, ctx, bin, appliance.host(), true)
-		defer stop()
+		t.Cleanup(stop)
 
 		tools := listAllTools(t, ctx, session)
 		var writeTools []string
@@ -89,7 +84,10 @@ func TestServeReadOnlyToolsIntegration(t *testing.T) {
 		if len(writeTools) == 0 {
 			t.Fatal("writes-enabled server listed no non-read-only tool; the read-only assertion would not discriminate")
 		}
-		requireOnlyLoginCalls(t, calls)
+
+		stop()
+		appliance.wait(t)
+		appliance.requireLoginOnly(t)
 	})
 }
 
@@ -105,8 +103,8 @@ func connectServe(t *testing.T, ctx context.Context, bin, host string, enableWri
 	}
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Env = scrubbedEnv()
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
+	stderr := &lockedBuffer{}
+	cmd.Stderr = stderr
 
 	client := mcp.NewClient(&mcp.Implementation{Name: "cli-integration-test"}, nil)
 	session, err := client.Connect(ctx, &mcp.CommandTransport{
@@ -116,11 +114,16 @@ func connectServe(t *testing.T, ctx context.Context, bin, host string, enableWri
 	if err != nil {
 		t.Fatalf("connect to serve: %v (server stderr: %s)", err, stderr.String())
 	}
-	return session, func() {
-		if err := session.Close(); err != nil {
-			t.Errorf("close session: %v (server stderr: %s)", err, stderr.String())
-		}
+
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			if err := session.Close(); err != nil {
+				t.Errorf("close session: %v (server stderr: %s)", err, stderr.String())
+			}
+		})
 	}
+	return session, stop
 }
 
 func listAllTools(t *testing.T, ctx context.Context, session *mcp.ClientSession) []*mcp.Tool {
@@ -133,15 +136,6 @@ func listAllTools(t *testing.T, ctx context.Context, session *mcp.ClientSession)
 		tools = append(tools, tool)
 	}
 	return tools
-}
-
-func requireOnlyLoginCalls(t *testing.T, calls func() []string) {
-	t.Helper()
-	for _, method := range calls() {
-		if method != "auth.login_with_api_key" && method != "core.ping" {
-			t.Fatalf("serve made unexpected RPC %q; the test must not call tools", method)
-		}
-	}
 }
 
 func scrubbedEnv() []string {
@@ -161,31 +155,60 @@ func scrubbedEnv() []string {
 	return env
 }
 
-func buildCLI(t *testing.T) string {
+func buildCLI(t *testing.T, ctx context.Context) string {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "truenas-mcp")
-	cmd := exec.Command("go", "build", "-trimpath", "-buildvcs=false", "-o", bin, ".")
+	cmd := exec.CommandContext(ctx, "go", "build", "-trimpath", "-buildvcs=false", "-o", bin, ".")
 	cmd.Dir = ".."
-	output, err := cmd.CombinedOutput()
-	if err != nil {
+	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build truenas-mcp: %v: %s", err, output)
 	}
 	return bin
+}
+
+// lockedBuffer is a strings.Builder that the CLI's stderr goroutine and the
+// test can use at the same time.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 // mockAppliance is an ephemeral loopback TLS WebSocket server for
 // /api/current. It answers the API-key login and core.ping RPCs and records
 // every method it sees so the test can prove no tool ran.
 type mockAppliance struct {
-	t    *testing.T
-	srv  *httptest.Server
-	mu   sync.Mutex
-	seen []string
+	t        *testing.T
+	srv      *httptest.Server
+	ended    chan struct{}
+	endOnce  sync.Once
+	mu       sync.Mutex
+	methods  []string
+	loginOK  bool
+	upgrader websocket.Upgrader
 }
 
 func newMockAppliance(t *testing.T) *mockAppliance {
 	t.Helper()
-	appliance := &mockAppliance{t: t}
+	appliance := &mockAppliance{
+		t:     t,
+		ended: make(chan struct{}),
+		upgrader: websocket.Upgrader{
+			// The dialer is the test's own loopback client and sends no Origin.
+			CheckOrigin: func(*http.Request) bool { return true },
+		},
+	}
 	appliance.srv = httptest.NewTLSServer(http.HandlerFunc(appliance.handle))
 	t.Cleanup(appliance.srv.Close)
 	return appliance
@@ -199,21 +222,18 @@ func (a *mockAppliance) host() string {
 	return u.Host
 }
 
-func (a *mockAppliance) resetCalls() func() []string {
-	a.mu.Lock()
-	a.seen = nil
-	a.mu.Unlock()
-	return func() []string {
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		return append([]string(nil), a.seen...)
+// wait blocks until the handler for the single serve connection has returned.
+func (a *mockAppliance) wait(t *testing.T) {
+	t.Helper()
+	select {
+	case <-a.ended:
+	case <-time.After(10 * time.Second):
+		t.Fatal("mock appliance connection did not close")
 	}
 }
 
-func (a *mockAppliance) record(method string) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.seen = append(a.seen, method)
+func (a *mockAppliance) markEnded() {
+	a.endOnce.Do(func() { close(a.ended) })
 }
 
 func (a *mockAppliance) handle(w http.ResponseWriter, r *http.Request) {
@@ -221,61 +241,48 @@ func (a *mockAppliance) handle(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	key := r.Header.Get("Sec-WebSocket-Key")
-	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") || key == "" {
-		http.Error(w, "expected a WebSocket upgrade", http.StatusBadRequest)
-		return
-	}
-	hijacker, ok := w.(http.Hijacker)
-	if !ok {
-		http.Error(w, "hijacking is unavailable", http.StatusInternalServerError)
-		return
-	}
-	conn, rw, err := hijacker.Hijack()
+	conn, err := a.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
+	defer a.markEnded()
 	defer func() { _ = conn.Close() }()
 
-	sum := sha1.Sum([]byte(key + websocketGUID)) // #nosec G505 -- RFC 6455 handshake, not a security control
-	accept := base64.StdEncoding.EncodeToString(sum[:])
-	_, _ = fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", accept)
-	if err := rw.Flush(); err != nil {
-		return
-	}
-
 	for {
-		opcode, payload, err := readFrame(rw.Reader)
+		_, payload, err := conn.ReadMessage()
 		if err != nil {
 			return
 		}
-		switch opcode {
-		case 0x1:
-			if data, ok := a.reply(payload); ok {
-				if err := writeFrame(rw.Writer, 0x1, data); err != nil {
-					return
-				}
-			}
-		case 0x8:
+		response, ok := a.reply(payload)
+		if !ok {
 			return
-		case 0x9:
-			if err := writeFrame(rw.Writer, 0xA, payload); err != nil {
-				return
-			}
+		}
+		if err := conn.WriteMessage(websocket.TextMessage, response); err != nil {
+			return
 		}
 	}
 }
 
 func (a *mockAppliance) reply(payload []byte) ([]byte, bool) {
 	var request struct {
-		ID     json.RawMessage `json:"id"`
-		Method string          `json:"method"`
+		ID     json.RawMessage   `json:"id"`
+		Method string            `json:"method"`
+		Params []json.RawMessage `json:"params"`
 	}
 	if err := json.Unmarshal(payload, &request); err != nil {
 		a.t.Errorf("mock received a non-JSON WebSocket message")
 		return nil, false
 	}
-	a.record(request.Method)
+
+	a.mu.Lock()
+	a.methods = append(a.methods, request.Method)
+	if request.Method == "auth.login_with_api_key" && len(request.Params) == 1 {
+		var key string
+		if json.Unmarshal(request.Params[0], &key) == nil && key == integrationAPIKey {
+			a.loginOK = true
+		}
+	}
+	a.mu.Unlock()
 
 	result := "null"
 	switch request.Method {
@@ -288,70 +295,29 @@ func (a *mockAppliance) reply(payload []byte) ([]byte, bool) {
 	return []byte(response), true
 }
 
-func readFrame(r *bufio.Reader) (byte, []byte, error) {
-	var header [2]byte
-	if _, err := io.ReadFull(r, header[:]); err != nil {
-		return 0, nil, err
-	}
-	opcode := header[0] & 0x0f
-	if header[0]&0x80 == 0 {
-		return 0, nil, fmt.Errorf("fragmented frames are not supported")
-	}
-	masked := header[1]&0x80 != 0
-	length := int64(header[1] & 0x7f)
-	switch length {
-	case 126:
-		var ext [2]byte
-		if _, err := io.ReadFull(r, ext[:]); err != nil {
-			return 0, nil, err
-		}
-		length = int64(binary.BigEndian.Uint16(ext[:]))
-	case 127:
-		var ext [8]byte
-		if _, err := io.ReadFull(r, ext[:]); err != nil {
-			return 0, nil, err
-		}
-		length = int64(binary.BigEndian.Uint64(ext[:]))
-	}
-	if length < 0 || length > maxFrameSize {
-		return 0, nil, fmt.Errorf("frame length %d out of range", length)
-	}
-	var mask [4]byte
-	if masked {
-		if _, err := io.ReadFull(r, mask[:]); err != nil {
-			return 0, nil, err
-		}
-	}
-	payload := make([]byte, length)
-	if _, err := io.ReadFull(r, payload); err != nil {
-		return 0, nil, err
-	}
-	if masked {
-		for i := range payload {
-			payload[i] ^= mask[i%4]
-		}
-	}
-	return opcode, payload, nil
-}
+// requireLoginOnly checks that the CLI authenticated with the synthetic key
+// before listing tools, and that nothing but login and ping reached the mock.
+func (a *mockAppliance) requireLoginOnly(t *testing.T) {
+	t.Helper()
+	a.mu.Lock()
+	methods := append([]string(nil), a.methods...)
+	loginOK := a.loginOK
+	a.mu.Unlock()
 
-func writeFrame(w *bufio.Writer, opcode byte, payload []byte) error {
-	header := []byte{0x80 | opcode}
-	switch {
-	case len(payload) < 126:
-		header = append(header, byte(len(payload)))
-	case len(payload) <= 65535:
-		header = append(header, 126, byte(len(payload)>>8), byte(len(payload)))
-	default:
-		header = append(header, 127, 0, 0, 0, 0)
-		var ext [4]byte
-		binary.BigEndian.PutUint32(ext[:], uint32(len(payload)))
-		header = append(header, ext[:]...)
+	loginCount := 0
+	for _, method := range methods {
+		switch method {
+		case "auth.login_with_api_key":
+			loginCount++
+		case "core.ping":
+		default:
+			t.Fatalf("serve made unexpected RPC %q; the test must not call tools", method)
+		}
 	}
-	if _, err := w.Write(header); err != nil {
-		return err
+	if loginCount == 0 {
+		t.Fatal("serve never authenticated with the API key")
 	}
-	if _, err := w.Write(payload); err != nil {
-		return err
+	if !loginOK {
+		t.Fatal("serve did not authenticate with the synthetic API key")
 	}
-	return w.Flush()
 }
