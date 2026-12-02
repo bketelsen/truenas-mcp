@@ -1473,6 +1473,19 @@ func protectionOrderFixture(now time.Time, ages ...time.Duration) protectionFixt
 	}
 }
 
+// protectionReportOf runs the tool on one fixture and returns its whole report.
+func protectionReportOf(t *testing.T, fixture protectionFixture) protectionReportJSON {
+	t.Helper()
+	result, err := callTool(t, fixture.mock(t), true, "truenas_protection_report", nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.IsError {
+		t.Fatalf("tool error: %s", resultText(t, result))
+	}
+	return decodeProtectionReport(t, resultText(t, result))
+}
+
 // protectionOnlyRow runs the tool on one fixture and returns its only row.
 func protectionOnlyRow(t *testing.T, fixture protectionFixture) protectionDatasetJSON {
 	t.Helper()
@@ -1521,23 +1534,81 @@ func TestProtectionReport_NewestSnapshot(t *testing.T) {
 func TestProtectionReport_MaxAgeRules(t *testing.T) {
 	fixProtectionNow(t, protectionTestNow)
 
-	t.Run("hourly and daily tasks", func(t *testing.T) {
-		fixture := protectionOrderFixture(protectionTestNow, time.Hour) // fresh, age 1 h
-		hourly := protectionTask(2, "tank", true, nil, "*", "0", true, "FINISHED")
-		fixture.tasks = append(fixture.tasks, hourly)
+	// The same two qualifying tasks reach the selection loop from either end:
+	// whichever end the hourly task is at, the threshold is twice the shortest
+	// interval. The tool orders parsed tasks by ID, so the order the loop sees
+	// is the ID order: the hourly task takes ID 1 when it is first and ID 2
+	// when it is last.
+	for _, tc := range []struct {
+		name          string
+		shortestFirst bool
+	}{
+		{"shortest first", true},
+		{"shortest last", false},
+	} {
+		t.Run("hourly and daily tasks, "+tc.name, func(t *testing.T) {
+			fixture := protectionOrderFixture(protectionTestNow, time.Hour) // fresh, age 1 h
+			hourlyID, dailyID := 2, 1
+			if tc.shortestFirst {
+				hourlyID, dailyID = 1, 2
+			}
+			fixture.tasks = []map[string]any{
+				protectionTask(dailyID, "tank", true, nil, "0", "0", true, "FINISHED"),
+				protectionTask(hourlyID, "tank", true, nil, "*", "0", true, "FINISHED"),
+			}
+			wantMinutes := []int{1440, 60}
+			if tc.shortestFirst {
+				wantMinutes = []int{60, 1440}
+			}
 
-		row := protectionOnlyRow(t, fixture)
-		if !slices.Equal(row.SnapshotTasks, []int{1, 2}) {
-			t.Fatalf("snapshot_tasks = %v, want [1 2]", row.SnapshotTasks)
-		}
-		// 2 x the smallest interval: 60 minutes -> 2 hours.
-		if row.MaxAgeHours == nil || *row.MaxAgeHours != 2 {
-			t.Errorf("max_age_hours = %v, want 2", row.MaxAgeHours)
-		}
-		if len(row.Flags) != 0 {
-			t.Errorf("flags = %v, want none", row.Flags)
-		}
-	})
+			// The tasks reach the selection loop in this order: the tool parses
+			// its task rows with this function, which orders them by ID.
+			parsed := protectionSnapshotTasksFromRows(fixture.tasks)
+			if len(parsed) != len(wantMinutes) {
+				t.Fatalf("%d parsed tasks, want %d", len(parsed), len(wantMinutes))
+			}
+			for i, want := range wantMinutes {
+				if parsed[i].ID != i+1 {
+					t.Errorf("parsed task %d is %d, want %d", i, parsed[i].ID, i+1)
+				}
+				if !parsed[i].HasInterval || parsed[i].IntervalMinutes != want {
+					t.Errorf("task %d interval = %d (has %v), want %d minutes",
+						parsed[i].ID, parsed[i].IntervalMinutes, parsed[i].HasInterval, want)
+				}
+			}
+
+			report := protectionReportOf(t, fixture)
+			if len(report.Datasets) != 1 {
+				t.Fatalf("%d rows, want 1: %+v", len(report.Datasets), report.Datasets)
+			}
+			row := report.Datasets[0]
+			if !slices.Equal(row.SnapshotTasks, []int{1, 2}) {
+				t.Errorf("snapshot_tasks = %v, want [1 2]", row.SnapshotTasks)
+			}
+			// The report lists the tasks by ID, each with its own interval.
+			if len(report.SnapshotTasks) != len(wantMinutes) {
+				t.Fatalf("%d task rows, want %d", len(report.SnapshotTasks), len(wantMinutes))
+			}
+			for i, task := range report.SnapshotTasks {
+				if got := task["id"]; got != float64(i+1) {
+					t.Errorf("task row %d has id %v, want %d", i, got, i+1)
+				}
+				if got := task["interval_hours"]; got != float64(wantMinutes[i])/60 {
+					t.Errorf("task %d interval_hours = %v, want %v", i+1, got, float64(wantMinutes[i])/60)
+				}
+			}
+			// 2 x the smallest interval: 60 minutes -> 2 hours, from either end.
+			if row.MaxAgeHours == nil {
+				t.Fatal("max_age_hours = nil, want 2")
+			}
+			if *row.MaxAgeHours != 2 {
+				t.Errorf("max_age_hours = %v, want 2", *row.MaxAgeHours)
+			}
+			if len(row.Flags) != 0 {
+				t.Errorf("flags = %v, want none", row.Flags)
+			}
+		})
+	}
 
 	t.Run("allow_empty false", func(t *testing.T) {
 		fixture := protectionOrderFixture(protectionTestNow, 10*24*time.Hour) // very old
