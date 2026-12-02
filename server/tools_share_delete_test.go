@@ -175,6 +175,9 @@ func (w *shareDeleteWireWriter) Write(p []byte) (int, error) {
 	armed := w.armed
 	w.mu.Unlock()
 	if armed {
+		// started signals entry to the write path, just before the write to the
+		// in-memory pipe. The client stops reading after initialization in this
+		// regression test, so the write then blocks until the wire is closed.
 		w.once.Do(func() { close(w.started) })
 	}
 	return w.Conn.Write(p)

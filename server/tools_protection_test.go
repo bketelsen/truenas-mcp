@@ -1278,6 +1278,9 @@ func TestProtectionReport_StaleThreshold(t *testing.T) {
 		wantAgeHours float64
 		wantMaxHours float64
 	}{
+		// 5 minutes sits between the exact 4-minute threshold and its rounded
+		// 0.1-hour (6-minute) display, so only an exact comparison flags it.
+		{"5 minutes on a 2-minute task", every2, 5 * time.Minute, true, 0.1, 0.1},
 		{"8 minutes on a 2-minute task", every2, 8 * time.Minute, true, 0.1, 0.1},
 		{"3 minutes on a 2-minute task", every2, 3 * time.Minute, false, 0.1, 0.1},
 		{"exactly 48 h on a daily task", daily, 48 * time.Hour, false, 48, 48},
@@ -1286,14 +1289,7 @@ func TestProtectionReport_StaleThreshold(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture := protectionAgeFixture(protectionTestNow, tc.schedule, tc.age)
-			result, err := callTool(t, fixture.mock(t), true, "truenas_protection_report", nil)
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if result.IsError {
-				t.Fatalf("tool error: %s", resultText(t, result))
-			}
-			got := decodeProtectionReport(t, resultText(t, result))
+			got := protectionReportOf(t, fixture)
 			if len(got.Datasets) != 1 {
 				t.Fatalf("%d rows, want 1", len(got.Datasets))
 			}
@@ -1489,14 +1485,7 @@ func protectionReportOf(t *testing.T, fixture protectionFixture) protectionRepor
 // protectionOnlyRow runs the tool on one fixture and returns its only row.
 func protectionOnlyRow(t *testing.T, fixture protectionFixture) protectionDatasetJSON {
 	t.Helper()
-	result, err := callTool(t, fixture.mock(t), true, "truenas_protection_report", nil)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if result.IsError {
-		t.Fatalf("tool error: %s", resultText(t, result))
-	}
-	got := decodeProtectionReport(t, resultText(t, result))
+	got := protectionReportOf(t, fixture)
 	if len(got.Datasets) != 1 {
 		t.Fatalf("%d rows, want 1: %+v", len(got.Datasets), got.Datasets)
 	}
