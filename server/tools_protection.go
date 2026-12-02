@@ -386,7 +386,16 @@ func protectionDatasetRowFor(d protectionDataset, in protectionInputs, taskByID 
 		row.UsedByDataset = formatBytesIEC(d.Used)
 	}
 
-	var intervals []int
+	// The smallest interval of the tasks that set the threshold, and whether one
+	// has: a covering task that allows an empty snapshot, and, for a replica,
+	// the periodic task of the replication that feeds it. The threshold is
+	// twice that interval, exactly, in minutes.
+	smallestInterval, hasInterval := 0, false
+	takeInterval := func(minutes int) {
+		if !hasInterval || minutes < smallestInterval {
+			smallestInterval, hasInterval = minutes, true
+		}
+	}
 	taskFailing := false
 
 	for _, t := range in.snapshotTasks {
@@ -397,7 +406,7 @@ func protectionDatasetRowFor(d protectionDataset, in protectionInputs, taskByID 
 		if covered {
 			row.SnapshotTasks = append(row.SnapshotTasks, t.ID)
 			if t.AllowEmpty && t.HasInterval {
-				intervals = append(intervals, t.IntervalMinutes)
+				takeInterval(t.IntervalMinutes)
 			}
 			if t.Failed {
 				taskFailing = true
@@ -442,7 +451,7 @@ func protectionDatasetRowFor(d protectionDataset, in protectionInputs, taskByID 
 		// The replica's freshness comes from the task that feeds the replication.
 		for _, id := range r.PeriodicTaskIDs {
 			if t, ok := taskByID[id]; ok && t.AllowEmpty && t.HasInterval {
-				intervals = append(intervals, t.IntervalMinutes)
+				takeInterval(t.IntervalMinutes)
 			}
 		}
 	}
@@ -450,11 +459,9 @@ func protectionDatasetRowFor(d protectionDataset, in protectionInputs, taskByID 
 	// The threshold stays exact in minutes. Only the displayed value is rounded,
 	// so 2 task intervals of 2 minutes still catch an 8-minute-old snapshot.
 	var maxAgeMinutes float64
-	hasMaxAge := false
-	if len(intervals) > 0 {
-		smallest := slices.Min(intervals)
-		maxAgeMinutes = 2 * float64(smallest)
-		hasMaxAge = true
+	hasMaxAge := hasInterval
+	if hasInterval {
+		maxAgeMinutes = 2 * float64(smallestInterval)
 		maxAge := protectionRound1(maxAgeMinutes / 60)
 		row.MaxAgeHours = &maxAge
 	}
