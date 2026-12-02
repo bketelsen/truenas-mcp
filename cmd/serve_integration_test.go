@@ -95,8 +95,12 @@ func TestServeReadOnlyToolsIntegration(t *testing.T) {
 	for _, problem := range problems {
 		t.Errorf("default mode: %s", problem)
 	}
-	for name := range defaultInventory {
-		if !annotationOf(t, defaultTools, name).ReadOnlyHint {
+	for name, tool := range defaultInventory {
+		if tool.Annotations == nil {
+			t.Errorf("tool %q has no annotations; the read-only listing must classify every tool", name)
+			continue
+		}
+		if !tool.Annotations.ReadOnlyHint {
 			t.Errorf("read-only server registered non-read-only tool %q", name)
 		}
 	}
@@ -183,21 +187,6 @@ func inventory(tools []*mcp.Tool) (map[string]*mcp.Tool, []string) {
 	return byName, problems
 }
 
-// annotationOf returns the tool's annotations, failing when it has none.
-func annotationOf(t *testing.T, tools []*mcp.Tool, name string) *mcp.ToolAnnotations {
-	t.Helper()
-	for _, tool := range tools {
-		if tool.Name == name {
-			if tool.Annotations == nil {
-				t.Fatalf("tool %q has no annotations; the read-only listing must classify every tool", name)
-			}
-			return tool.Annotations
-		}
-	}
-	t.Fatalf("tool %q is missing from the listing", name)
-	return nil
-}
-
 // connectServe starts `serve` against the mock and returns an initialized MCP
 // session. The environment is scrubbed so no inherited TrueNAS setting changes
 // the mode, and writes are requested only through the explicit flag.
@@ -230,6 +219,9 @@ func connectServe(t *testing.T, ctx context.Context, bin, host string, enableWri
 			}
 		})
 	}
+	// Every caller gets the transport closed even when a later Fatalf would
+	// skip its own stop; the explicit stop still runs first, before assertions.
+	t.Cleanup(stop)
 	return session, stop
 }
 
@@ -378,8 +370,8 @@ func (a *mockAppliance) reply(payload []byte) ([]byte, bool) {
 		Params []json.RawMessage `json:"params"`
 	}
 	if err := json.Unmarshal(payload, &request); err != nil {
-		// Report from the test goroutine once the handler has returned, never
-		// from here: testing.T is not to be called from another goroutine.
+		// Keep it for the test goroutine to report once the handler has
+		// returned: a testing.T call from here can outlive the test.
 		a.recordProblem("mock received a non-JSON WebSocket message")
 		return nil, false
 	}
