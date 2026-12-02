@@ -8,6 +8,7 @@ import (
 	"net"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -133,24 +134,76 @@ func TestShareDelete_RejectsInvalidIDs(t *testing.T) {
 	}
 }
 
+type shareDeleteWire struct {
+	request   func(string, any)
+	session   *mcp.ServerSession
+	client    net.Conn
+	server    net.Conn
+	writer    *shareDeleteWireWriter
+	closeOnce sync.Once
+}
+
+func (w *shareDeleteWire) close() {
+	w.closeOnce.Do(func() {
+		// Close the transport before waiting for the MCP session. A pending
+		// notification blocks writing to net.Pipe until its peer is closed;
+		// ServerSession.Close would otherwise wait on that write forever.
+		_ = w.server.Close()
+		_ = w.client.Close()
+		if w.session != nil {
+			_ = w.session.Close()
+		}
+	})
+}
+
+type shareDeleteWireWriter struct {
+	net.Conn
+	mu      sync.Mutex
+	armed   bool
+	once    sync.Once
+	started chan struct{}
+}
+
+func (w *shareDeleteWireWriter) arm() {
+	w.mu.Lock()
+	w.armed = true
+	w.mu.Unlock()
+}
+
+func (w *shareDeleteWireWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	armed := w.armed
+	w.mu.Unlock()
+	if armed {
+		w.once.Do(func() { close(w.started) })
+	}
+	return w.Conn.Write(p)
+}
+
 func openShareDeleteWire(t *testing.T, caller *recordingCaller) func(string, any) {
+	t.Helper()
+	return openShareDeleteWireFixture(t, caller).request
+}
+
+func openShareDeleteWireFixture(t *testing.T, caller *recordingCaller) *shareDeleteWire {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	t.Cleanup(cancel)
-	client, pipe := net.Pipe()
-	t.Cleanup(func() { _ = client.Close() })
-	t.Cleanup(func() { _ = pipe.Close() })
+	client, server := net.Pipe()
+	writer := &shareDeleteWireWriter{Conn: server, started: make(chan struct{})}
+	wire := &shareDeleteWire{client: client, server: server, writer: writer}
+	t.Cleanup(wire.close)
 	deadline, _ := ctx.Deadline()
 	if err := client.SetDeadline(deadline); err != nil {
 		t.Fatal(err)
 	}
 
 	s := New(caller, false)
-	session, err := s.Connect(ctx, &mcp.IOTransport{Reader: pipe, Writer: pipe}, nil)
+	session, err := s.Connect(ctx, &mcp.IOTransport{Reader: server, Writer: writer}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = session.Close() })
+	wire.session = session
 
 	// Read from the transport directly, before an MCP client can decode schema
 	// numbers as float64 (which cannot represent MaxInt64).
@@ -175,7 +228,48 @@ func openShareDeleteWire(t *testing.T, caller *recordingCaller) func(string, any
 		t.Fatalf("initialize: result=%s error=%s", initialized.Result, initialized.Error)
 	}
 	request(`{"jsonrpc":"2.0","method":"notifications/initialized"}`, nil)
-	return request
+	wire.request = request
+	return wire
+}
+
+func TestShareDelete_WireCleanupWithPendingNotification(t *testing.T) {
+	wire := openShareDeleteWireFixture(t, &recordingCaller{})
+	wire.writer.arm()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- wire.session.NotifyProgress(context.Background(), &mcp.ProgressNotificationParams{
+			ProgressToken: "pending",
+			Progress:      1,
+		})
+	}()
+
+	select {
+	case <-wire.writer.started:
+	case err := <-errCh:
+		t.Fatalf("notification returned before it blocked: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("notification did not start")
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		wire.close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		// Unblock the reverted cleanup before failing: t.Cleanup would
+		// otherwise wait on the same Close call.
+		_ = wire.server.Close()
+		_ = wire.client.Close()
+		t.Fatal("wire cleanup blocked with a pending notification")
+	}
+	select {
+	case <-errCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("pending notification did not return after cleanup")
+	}
 }
 
 func TestShareDelete_IDSchemaWireBounds(t *testing.T) {
