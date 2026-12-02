@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -22,73 +23,168 @@ import (
 
 const integrationAPIKey = "synthetic-integration-key"
 
+// wantWriteTools is the authoritative set of tools that may be listed as
+// non-read-only, mirrored here on purpose: the test package cannot see
+// server/mock_test.go's writeToolNames, so a deliberate copy keeps this check
+// independent of the code it guards. Adding or reclassifying a write tool means
+// editing this list, server/mock_test.go and server/annotations_test.go
+// together. A write tool mislabeled read-only in server code fails the
+// inventory assertion below.
+var wantWriteTools = []string{
+	"truenas_dataset_create",
+	"truenas_dataset_delete",
+	"truenas_snapshot_create",
+	"truenas_snapshot_delete",
+	"truenas_snapshot_task_create",
+	"truenas_snapshot_task_run",
+	"truenas_replication_task_create",
+	"truenas_smb_create",
+	"truenas_smb_delete",
+	"truenas_nfs_create",
+	"truenas_nfs_delete",
+	"truenas_alert_dismiss",
+	"truenas_app_start",
+	"truenas_app_stop",
+	"truenas_app_restart",
+	"truenas_app_update",
+	"truenas_app_update_all",
+	"truenas_app_configure",
+	"truenas_app_compose_update",
+	"truenas_app_delete",
+}
+
+// The two startup lines on stderr ("Connecting to TrueNAS at …" and "Starting
+// MCP server on stdio (read-only mode|writes enabled)…") are not asserted: they
+// are user-facing notices whose wording is free to change, and the tool
+// inventory and its annotations already prove which mode ran. A test on that
+// prose would fail on a cosmetic edit and prove no extra behaviour.
+//
 // TestServeReadOnlyToolsIntegration runs the real `truenas-mcp serve` binary as a
-// subprocess and lists its tools over the MCP stdio transport. The only remote
-// peer is an ephemeral loopback TLS WebSocket that answers the login RPC, so no
-// appliance, credential or write call is involved.
+// subprocess in both modes and lists its tools over the MCP stdio transport. The
+// only remote peer is an ephemeral loopback TLS WebSocket that answers the login
+// RPC, so no appliance, credential or write call is involved.
 func TestServeReadOnlyToolsIntegration(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
 	defer cancel()
 
 	bin := buildCLI(t, ctx)
 
-	t.Run("default is read-only", func(t *testing.T) {
-		appliance := newMockAppliance(t)
-		session, stop := connectServe(t, ctx, bin, appliance.host(), false)
-		t.Cleanup(stop)
+	// The default mode: every tool is read-only and the report tools are there.
+	appliance := newMockAppliance(t)
+	session, stop := connectServe(t, ctx, bin, appliance.host(), false)
+	defaultTools := listAllTools(t, ctx, session)
+	stop()
+	appliance.wait(t)
+	appliance.requireLoginOnly(t)
+	appliance.requireNoProtocolErrors(t)
 
-		tools := listAllTools(t, ctx, session)
-		if len(tools) == 0 {
-			t.Fatal("tools/list returned no tools")
-		}
+	// The opt-in mode: the full inventory, each tool annotated.
+	appliance = newMockAppliance(t)
+	session, stop = connectServe(t, ctx, bin, appliance.host(), true)
+	optInTools := listAllTools(t, ctx, session)
+	stop()
+	appliance.wait(t)
+	appliance.requireLoginOnly(t)
+	appliance.requireNoProtocolErrors(t)
 
-		seen := map[string]bool{}
-		for _, tool := range tools {
-			seen[tool.Name] = true
-			if tool.Annotations == nil {
-				t.Fatalf("tool %q has no annotations; the read-only listing must classify every tool", tool.Name)
-			}
-			if !tool.Annotations.ReadOnlyHint {
-				t.Fatalf("read-only server registered non-read-only tool %q", tool.Name)
-			}
-		}
-		for _, name := range []string{"truenas_health_report", "truenas_protection_report"} {
-			if !seen[name] {
-				t.Fatalf("read-only server is missing report tool %q", name)
-			}
-		}
-		if seen["truenas_dataset_delete"] {
-			t.Fatal("read-only server registered a known write tool")
-		}
+	if len(optInTools) == 0 {
+		t.Fatal("tools/list returned no tools with writes enabled")
+	}
 
-		stop()
-		appliance.wait(t)
-		appliance.requireLoginOnly(t)
-	})
-
-	t.Run("explicit opt-in lists write tools", func(t *testing.T) {
-		appliance := newMockAppliance(t)
-		session, stop := connectServe(t, ctx, bin, appliance.host(), true)
-		t.Cleanup(stop)
-
-		tools := listAllTools(t, ctx, session)
-		var writeTools []string
-		for _, tool := range tools {
-			if tool.Annotations == nil {
-				t.Fatalf("tool %q has no annotations", tool.Name)
-			}
-			if !tool.Annotations.ReadOnlyHint {
-				writeTools = append(writeTools, tool.Name)
-			}
+	defaultInventory, problems := inventory(defaultTools)
+	for _, problem := range problems {
+		t.Errorf("default mode: %s", problem)
+	}
+	for name, tool := range defaultInventory {
+		if tool.Annotations == nil {
+			t.Errorf("tool %q has no annotations; the read-only listing must classify every tool", name)
+			continue
 		}
-		if len(writeTools) == 0 {
-			t.Fatal("writes-enabled server listed no non-read-only tool; the read-only assertion would not discriminate")
+		if !tool.Annotations.ReadOnlyHint {
+			t.Errorf("read-only server registered non-read-only tool %q", name)
 		}
+	}
+	optInInventory, problems := inventory(optInTools)
+	for _, problem := range problems {
+		t.Errorf("writes-enabled mode: %s", problem)
+	}
 
-		stop()
-		appliance.wait(t)
-		appliance.requireLoginOnly(t)
-	})
+	// The default inventory is exactly the opt-in inventory's read-only tools:
+	// no tool is missing from either side, and none is only in one mode.
+	optInReadOnly := map[string]bool{}
+	for name, tool := range optInInventory {
+		if tool.Annotations == nil {
+			t.Errorf("tool %q has no annotations; the opt-in listing must classify every tool", name)
+			continue
+		}
+		if tool.Annotations.ReadOnlyHint {
+			optInReadOnly[name] = true
+		}
+	}
+	for name := range optInReadOnly {
+		if _, ok := defaultInventory[name]; !ok {
+			t.Errorf("read-only tool %q is missing from the default inventory", name)
+		}
+	}
+	for name := range defaultInventory {
+		if !optInReadOnly[name] {
+			t.Errorf("default inventory lists %q, which the opt-in listing does not mark read-only", name)
+		}
+	}
+	for _, name := range []string{"truenas_health_report", "truenas_protection_report"} {
+		if _, ok := defaultInventory[name]; !ok {
+			t.Errorf("read-only server is missing report tool %q", name)
+		}
+		if _, ok := optInInventory[name]; !ok || !optInReadOnly[name] {
+			t.Errorf("writes-enabled server is missing read-only report tool %q", name)
+		}
+	}
+
+	// The write set is exactly the authoritative one: a write tool mislabeled
+	// read-only, a new write tool, or a stale name fails here by category.
+	gotWrites := map[string]bool{}
+	for name, tool := range optInInventory {
+		if tool.Annotations != nil && !tool.Annotations.ReadOnlyHint {
+			gotWrites[name] = true
+		}
+	}
+	for name := range gotWrites {
+		if !slices.Contains(wantWriteTools, name) {
+			t.Errorf("unexpected non-read-only tool %q; add it to wantWriteTools only if it really writes", name)
+		}
+	}
+	for _, name := range wantWriteTools {
+		tool, ok := optInInventory[name]
+		if !ok {
+			t.Errorf("write tool %q is not listed with writes enabled", name)
+			continue
+		}
+		if tool.Annotations == nil || tool.Annotations.ReadOnlyHint {
+			t.Errorf("write tool %q is listed without a non-read-only annotation", name)
+		}
+	}
+	if len(gotWrites) != len(wantWriteTools) {
+		t.Errorf("writes-enabled server lists %d non-read-only tools, want %d", len(gotWrites), len(wantWriteTools))
+	}
+}
+
+// inventory maps the listed tools by name and reports a repeated or unnamed
+// tool, so a duplicate or empty entry cannot pass as a complete set.
+func inventory(tools []*mcp.Tool) (map[string]*mcp.Tool, []string) {
+	byName := make(map[string]*mcp.Tool, len(tools))
+	var problems []string
+	for _, tool := range tools {
+		if tool.Name == "" {
+			problems = append(problems, "a listed tool has an empty name")
+			continue
+		}
+		if _, ok := byName[tool.Name]; ok {
+			problems = append(problems, fmt.Sprintf("tool %q is listed more than once", tool.Name))
+			continue
+		}
+		byName[tool.Name] = tool
+	}
+	return byName, problems
 }
 
 // connectServe starts `serve` against the mock and returns an initialized MCP
@@ -123,6 +219,9 @@ func connectServe(t *testing.T, ctx context.Context, bin, host string, enableWri
 			}
 		})
 	}
+	// Every caller gets the transport closed even when a later Fatalf would
+	// skip its own stop; the explicit stop still runs first, before assertions.
+	t.Cleanup(stop)
 	return session, stop
 }
 
@@ -195,6 +294,7 @@ type mockAppliance struct {
 	endOnce  sync.Once
 	mu       sync.Mutex
 	methods  []string
+	problems []string
 	loginOK  bool
 	upgrader websocket.Upgrader
 }
@@ -270,7 +370,9 @@ func (a *mockAppliance) reply(payload []byte) ([]byte, bool) {
 		Params []json.RawMessage `json:"params"`
 	}
 	if err := json.Unmarshal(payload, &request); err != nil {
-		a.t.Errorf("mock received a non-JSON WebSocket message")
+		// Keep it for the test goroutine to report once the handler has
+		// returned: a testing.T call from here can outlive the test.
+		a.recordProblem("mock received a non-JSON WebSocket message")
 		return nil, false
 	}
 
@@ -293,6 +395,25 @@ func (a *mockAppliance) reply(payload []byte) ([]byte, bool) {
 	}
 	response := fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":%s}`, request.ID, result)
 	return []byte(response), true
+}
+
+// recordProblem keeps a protocol problem for the test goroutine to report.
+func (a *mockAppliance) recordProblem(problem string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.problems = append(a.problems, problem)
+}
+
+// requireNoProtocolErrors reports the problems the handler recorded, called
+// after the client stopped and the handler returned.
+func (a *mockAppliance) requireNoProtocolErrors(t *testing.T) {
+	t.Helper()
+	a.mu.Lock()
+	problems := append([]string(nil), a.problems...)
+	a.mu.Unlock()
+	for _, problem := range problems {
+		t.Error(problem)
+	}
 }
 
 // requireLoginOnly checks that the CLI authenticated with the synthetic key

@@ -64,7 +64,11 @@ them rather than improvising, whichever agent you are:
   `golangci-lint`.
 
 **Test reliability.** No sleeps for timing (wait on a condition or inject a
-clock). No network and no wall clock in unit tests (inject them). A flaky test
+clock). No network and no wall clock in unit tests (inject them): a unit test
+runs offline with the mocks of `server/mock_test.go`. An integration test may
+use an isolated loopback-only fixture, such as the ephemeral TLS WebSocket of
+`cmd/serve_integration_test.go`, with synthetic credentials; it never reaches a
+live appliance and never uses a real credential. A flaky test
 gets an issue, then a fix or a quarantine (skip with the issue link) in the
 same PR. Never retry a job or a test until it is green.
 
