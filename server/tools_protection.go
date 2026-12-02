@@ -459,7 +459,6 @@ func protectionDatasetRowFor(d protectionDataset, in protectionInputs, taskByID 
 	// The threshold stays exact in minutes. Only the displayed value is rounded,
 	// so 2 task intervals of 2 minutes still catch an 8-minute-old snapshot.
 	var maxAgeMinutes float64
-	hasMaxAge := hasInterval
 	if hasInterval {
 		maxAgeMinutes = 2 * float64(smallestInterval)
 		maxAge := protectionRound1(maxAgeMinutes / 60)
@@ -485,7 +484,7 @@ func protectionDatasetRowFor(d protectionDataset, in protectionInputs, taskByID 
 	case row.NewestSnapshot == "":
 		row.Flags = append(row.Flags, "no_snapshot")
 	}
-	if hasAge && hasMaxAge && ageMinutes > maxAgeMinutes {
+	if hasAge && hasInterval && ageMinutes > maxAgeMinutes {
 		row.Flags = append(row.Flags, "stale")
 	}
 	if taskFailing {
