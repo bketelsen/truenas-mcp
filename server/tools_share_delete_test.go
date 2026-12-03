@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -158,16 +159,28 @@ func (w *shareDeleteWire) close() {
 
 type shareDeleteWireWriter struct {
 	net.Conn
-	mu      sync.Mutex
-	armed   bool
-	once    sync.Once
-	started chan struct{}
+	mu           sync.Mutex
+	armed        bool
+	once         sync.Once
+	started      chan struct{}
+	injectMu     sync.Mutex
+	injectBefore []string
 }
 
 func (w *shareDeleteWireWriter) arm() {
 	w.mu.Lock()
 	w.armed = true
 	w.mu.Unlock()
+}
+
+// injectBeforeNext queues raw JSON-RPC frames to write on the wire just before
+// the next frame the server writes. The SDK serializes its own writes, so the
+// queued frames land first and a test can interleave a server notification with
+// a reply exactly, without a sleep.
+func (w *shareDeleteWireWriter) injectBeforeNext(frames ...string) {
+	w.injectMu.Lock()
+	w.injectBefore = append(w.injectBefore, frames...)
+	w.injectMu.Unlock()
 }
 
 func (w *shareDeleteWireWriter) Write(p []byte) (int, error) {
@@ -180,6 +193,15 @@ func (w *shareDeleteWireWriter) Write(p []byte) (int, error) {
 		// regression test, so the write then blocks until the wire is closed.
 		w.once.Do(func() { close(w.started) })
 	}
+	w.injectMu.Lock()
+	frames := w.injectBefore
+	w.injectBefore = nil
+	w.injectMu.Unlock()
+	for _, frame := range frames {
+		if _, err := w.Conn.Write([]byte(frame + "\n")); err != nil {
+			return 0, err
+		}
+	}
 	return w.Conn.Write(p)
 }
 
@@ -189,6 +211,14 @@ func openShareDeleteWire(t *testing.T, caller *recordingCaller) func(string, any
 }
 
 func openShareDeleteWireFixture(t *testing.T, caller *recordingCaller) *shareDeleteWire {
+	t.Helper()
+	return openShareDeleteWireFixtureWith(t, caller)
+}
+
+// openShareDeleteWireFixtureWith starts the wire and, when inject is non-empty,
+// writes those raw frames just before the initialize reply, so a test can prove
+// that a server notification on the wire is not mistaken for the reply.
+func openShareDeleteWireFixtureWith(t *testing.T, caller *recordingCaller, inject ...string) *shareDeleteWire {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	t.Cleanup(cancel)
@@ -216,12 +246,41 @@ func openShareDeleteWireFixture(t *testing.T, caller *recordingCaller) *shareDel
 		if _, err := fmt.Fprintln(client, message); err != nil {
 			t.Fatal(err)
 		}
-		if reply != nil {
-			if err := dec.Decode(reply); err != nil {
+		if reply == nil {
+			return
+		}
+		var sent struct {
+			ID json.RawMessage
+		}
+		if err := json.Unmarshal([]byte(message), &sent); err != nil {
+			t.Fatalf("parse request %s: %v", message, err)
+		}
+		for {
+			var raw json.RawMessage
+			if err := dec.Decode(&raw); err != nil {
 				t.Fatalf("decode response to %s: %v", message, err)
 			}
+			var frame struct {
+				ID     json.RawMessage
+				Method string
+			}
+			if err := json.Unmarshal(raw, &frame); err != nil {
+				t.Fatalf("parse frame for %s: %v", message, err)
+			}
+			// A server notification or request is not our reply: skip it and
+			// read on. The reply is the frame without a method whose ID matches
+			// the request, so an interleaved notification cannot be consumed as
+			// the reply.
+			if frame.Method != "" || !bytes.Equal(frame.ID, sent.ID) {
+				continue
+			}
+			if err := json.Unmarshal(raw, reply); err != nil {
+				t.Fatalf("decode response to %s: %v", message, err)
+			}
+			return
 		}
 	}
+	writer.injectBeforeNext(inject...)
 	var initialized struct {
 		Result json.RawMessage
 		Error  json.RawMessage
@@ -272,6 +331,36 @@ func TestShareDelete_WireCleanupWithPendingNotification(t *testing.T) {
 	case <-errCh:
 	case <-time.After(2 * time.Second):
 		t.Fatal("pending notification did not return after cleanup")
+	}
+}
+
+const shareDeleteListChanged = `{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{}}`
+
+// A list-changed notification can reach the wire before a reply. go-sdk v1.4.0
+// scheduled one on every tool add even when no session existed yet, and its
+// 10 ms timer raced the initialize reply; the one-shot decoder then read the
+// notification as the reply (empty result and error). This exercises the same
+// interleaving for initialize and for a call, and requires the reply to be
+// matched by JSON-RPC ID.
+func TestShareDelete_WireReplyMatchedAfterNotification(t *testing.T) {
+	caller := &recordingCaller{}
+	// A failure to skip the notification here fails the fixture's initialize
+	// check with "initialize: result= error=", the shape of the CI failure.
+	wire := openShareDeleteWireFixtureWith(t, caller, shareDeleteListChanged)
+	wire.writer.injectBeforeNext(shareDeleteListChanged)
+	var reply struct {
+		ID    int
+		Error struct{ Message string }
+	}
+	wire.request(fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":%q,"arguments":null}}`, "truenas_smb_delete"), &reply)
+	if reply.ID != 2 {
+		t.Errorf("response id = %d, want 2", reply.ID)
+	}
+	if got, want := reply.Error.Message, `required parameter "id" missing`; !strings.HasSuffix(got, want) {
+		t.Errorf("error = %q, want %q", got, want)
+	}
+	if calls := caller.recorded(); len(calls) != 0 {
+		t.Errorf("middleware calls = %v, want none", calls)
 	}
 }
 
