@@ -135,13 +135,35 @@ func TestShareDelete_RejectsInvalidIDs(t *testing.T) {
 	}
 }
 
+// shareDeleteWireFrame is the part of a non-reply frame the reader used to
+// decide to skip it, recorded so a test can prove the skip happened rather
+// than infer it from a passing reply.
+type shareDeleteWireFrame struct {
+	Method string
+	ID     string
+}
+
 type shareDeleteWire struct {
 	request   func(string, any)
 	session   *mcp.ServerSession
 	client    net.Conn
 	server    net.Conn
 	writer    *shareDeleteWireWriter
+	skipMu    sync.Mutex
+	skipped   []shareDeleteWireFrame
 	closeOnce sync.Once
+}
+
+func (w *shareDeleteWire) noteSkipped(frame shareDeleteWireFrame) {
+	w.skipMu.Lock()
+	w.skipped = append(w.skipped, frame)
+	w.skipMu.Unlock()
+}
+
+func (w *shareDeleteWire) skippedFrames() []shareDeleteWireFrame {
+	w.skipMu.Lock()
+	defer w.skipMu.Unlock()
+	return append([]shareDeleteWireFrame(nil), w.skipped...)
 }
 
 func (w *shareDeleteWire) close() {
@@ -165,6 +187,16 @@ type shareDeleteWireWriter struct {
 	started      chan struct{}
 	injectMu     sync.Mutex
 	injectBefore []string
+	injectedMu   sync.Mutex
+	injected     []string
+}
+
+// injectedFrames returns the raw frames the writer actually put on the wire,
+// so a test can fail when injection silently becomes a no-op.
+func (w *shareDeleteWireWriter) injectedFrames() []string {
+	w.injectedMu.Lock()
+	defer w.injectedMu.Unlock()
+	return append([]string(nil), w.injected...)
 }
 
 func (w *shareDeleteWireWriter) arm() {
@@ -201,6 +233,9 @@ func (w *shareDeleteWireWriter) Write(p []byte) (int, error) {
 		if _, err := w.Conn.Write([]byte(frame + "\n")); err != nil {
 			return 0, err
 		}
+		w.injectedMu.Lock()
+		w.injected = append(w.injected, frame)
+		w.injectedMu.Unlock()
 	}
 	return w.Conn.Write(p)
 }
@@ -272,6 +307,7 @@ func openShareDeleteWireFixtureWith(t *testing.T, caller *recordingCaller, injec
 			// the request, so an interleaved notification cannot be consumed as
 			// the reply.
 			if frame.Method != "" || !bytes.Equal(frame.ID, sent.ID) {
+				wire.noteSkipped(shareDeleteWireFrame{Method: frame.Method, ID: string(frame.ID)})
 				continue
 			}
 			if err := json.Unmarshal(raw, reply); err != nil {
@@ -361,6 +397,85 @@ func TestShareDelete_WireReplyMatchedAfterNotification(t *testing.T) {
 	}
 	if calls := caller.recorded(); len(calls) != 0 {
 		t.Errorf("middleware calls = %v, want none", calls)
+	}
+}
+
+const (
+	// A valid reply for a request the client never sent: only the ID guard
+	// can skip it.
+	shareDeleteUnrelatedReply = `{"jsonrpc":"2.0","id":99,"result":{}}`
+	// A server request that reuses the outstanding call ID: only the method
+	// guard can skip it, because its ID matches the pending call.
+	shareDeletePingRequest = `{"jsonrpc":"2.0","id":2,"method":"ping"}`
+)
+
+// TestShareDelete_WireInitializeNotificationSkipped proves the injected
+// list-changed notification reaches the wire before the initialize reply and
+// is skipped at the initialize checkpoint. Both facts are recorded directly:
+// the writer lists the frame it wrote and the reader lists the frame it
+// skipped, so a disabled injection or a disabled guard cannot pass silently.
+func TestShareDelete_WireInitializeNotificationSkipped(t *testing.T) {
+	wire := openShareDeleteWireFixtureWith(t, &recordingCaller{}, shareDeleteListChanged)
+
+	injected := wire.writer.injectedFrames()
+	if len(injected) != 1 || injected[0] != shareDeleteListChanged {
+		t.Fatalf("injected frames = %q, want exactly the list-changed notification", injected)
+	}
+	skipped := wire.skippedFrames()
+	want := []shareDeleteWireFrame{{Method: "notifications/tools/list_changed"}}
+	if !reflect.DeepEqual(skipped, want) {
+		t.Fatalf("skipped frames = %+v, want the injected notification at initialize: %+v", skipped, want)
+	}
+}
+
+// TestShareDelete_WireCallReplyMatchedAfterInjectedFrames interleaves, before
+// the tools/call reply, a reply with an unrelated ID, a server request that
+// reuses the outstanding call ID, and a notification. The call must still be
+// answered with its own ID and the missing-ID error, and every injected frame
+// must be observed on the wire and skipped.
+func TestShareDelete_WireCallReplyMatchedAfterInjectedFrames(t *testing.T) {
+	caller := &recordingCaller{}
+	// Wire injection is available synchronously: the fixture and this test
+	// queue frames right before the initialize and tools/call replies.
+	wire := openShareDeleteWireFixtureWith(t, caller, shareDeleteListChanged)
+	callFrames := []string{shareDeleteUnrelatedReply, shareDeletePingRequest, shareDeleteListChanged}
+	wire.writer.injectBeforeNext(callFrames...)
+
+	var reply struct {
+		ID    int
+		Error struct{ Message string }
+	}
+	wire.request(fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":%q,"arguments":null}}`, "truenas_smb_delete"), &reply)
+	if reply.ID != 2 {
+		t.Errorf("response id = %d, want 2", reply.ID)
+	}
+	if got, want := reply.Error.Message, `required parameter "id" missing`; !strings.HasSuffix(got, want) {
+		t.Errorf("error = %q, want %q", got, want)
+	}
+	if calls := caller.recorded(); len(calls) != 0 {
+		t.Errorf("middleware calls = %v, want none", calls)
+	}
+
+	// The injected frames must actually have traversed the wire, initialize
+	// notification first, then the three frames queued for the call.
+	injected := wire.writer.injectedFrames()
+	wantInjected := append([]string{shareDeleteListChanged}, callFrames...)
+	if !reflect.DeepEqual(injected, wantInjected) {
+		t.Fatalf("injected frames = %q, want %q", injected, wantInjected)
+	}
+	// Each frame must have been skipped at the checkpoint that saw it: the
+	// initialize notification first, then the unrelated reply by ID, the ping
+	// request by method, and the notification by method before the real reply
+	// is accepted.
+	skipped := wire.skippedFrames()
+	wantSkipped := []shareDeleteWireFrame{
+		{Method: "notifications/tools/list_changed"},
+		{ID: "99"},
+		{Method: "ping", ID: "2"},
+		{Method: "notifications/tools/list_changed"},
+	}
+	if !reflect.DeepEqual(skipped, wantSkipped) {
+		t.Fatalf("skipped frames = %+v, want %+v", skipped, wantSkipped)
 	}
 }
 
