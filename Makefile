@@ -139,6 +139,7 @@ ci: verify
 	@echo "==> cross-architecture build"
 	GOOS=linux GOARCH=amd64 $(MAKE) build
 	GOOS=linux GOARCH=arm64 $(MAKE) build
+	GOOS=windows GOARCH=amd64 $(MAKE) build
 	GOOS=darwin GOARCH=arm64 $(MAKE) build
 	@echo "==> CI gate passed"
 
