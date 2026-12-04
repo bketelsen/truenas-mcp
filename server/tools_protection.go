@@ -767,17 +767,22 @@ func taskCovers(root string, recursive bool, exclude []string, ds string) (cover
 func namingSchemaRegexp(schema string) (*regexp.Regexp, error) {
 	var b strings.Builder
 	b.WriteString("^")
-	for i := 0; i < len(schema); i++ {
-		if schema[i] != '%' {
-			b.WriteString(regexp.QuoteMeta(string(schema[i])))
+	// Walk runes, not bytes: a literal outside ASCII must be quoted as one
+	// character. Walking bytes would quote each byte of a multibyte rune on
+	// its own, and after an unknown non-ASCII directive it would leave a
+	// continuation byte behind as a literal.
+	runes := []rune(schema)
+	for i := 0; i < len(runes); i++ {
+		if runes[i] != '%' {
+			b.WriteString(regexp.QuoteMeta(string(runes[i])))
 			continue
 		}
-		if i+1 >= len(schema) {
+		if i+1 >= len(runes) {
 			b.WriteString(regexp.QuoteMeta("%"))
 			break
 		}
 		i++
-		switch schema[i] {
+		switch runes[i] {
 		case 'Y':
 			b.WriteString(`\d{4}`)
 		case 'm', 'd', 'H', 'M', 'S', 'y':
