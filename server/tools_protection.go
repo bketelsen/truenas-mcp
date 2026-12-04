@@ -798,14 +798,22 @@ func namingSchemaRegexp(schema string) (*regexp.Regexp, error) {
 	return regexp.Compile(b.String())
 }
 
-// protectionPeriodicMatchers builds one pattern per naming schema of a snapshot
-// task or a replication. A schema that does not compile is skipped.
+// protectionPeriodicMatchers builds one pattern per distinct naming schema of a
+// snapshot task or a replication, in the order the schemas first appear. A
+// schema named more than once is compiled once: the same string would give the
+// same pattern, so the later mentions add nothing. An empty schema, and a schema
+// that does not compile, is skipped.
 func protectionPeriodicMatchers(tasks []protectionSnapshotTask, replications []protectionReplication) []*regexp.Regexp {
 	var matchers []*regexp.Regexp
+	seen := make(map[string]struct{})
 	add := func(schema string) {
 		if schema == "" {
 			return
 		}
+		if _, ok := seen[schema]; ok {
+			return
+		}
+		seen[schema] = struct{}{}
 		if re, err := namingSchemaRegexp(schema); err == nil {
 			matchers = append(matchers, re)
 		}

@@ -307,6 +307,150 @@ func TestProtectionPeriodicMatchers(t *testing.T) {
 	}
 }
 
+// TestProtectionReport_RepeatedNamingSchemas checks the naming schemas of the
+// snapshot tasks and replications together, where the same schema is named by
+// more than one task or replication. The pattern set is not per task: every
+// distinct schema is in effect for every dataset, so each snapshot below is
+// classified by its own schema even though that schema is also named elsewhere.
+func TestProtectionReport_RepeatedNamingSchemas(t *testing.T) {
+	fixProtectionNow(t, protectionTestNow)
+	tenHoursAgo := protectionTestNow.Add(-10 * time.Hour)
+
+	// Two tasks and one replication name "nightly-%Y"; one of the replication
+	// entries names it again, and "keep-%Y" twice. A fourth task names
+	// "weekly-%Y", which no other task names.
+	withRepeats := func() protectionFixture {
+		nightly := protectionTask(1, "tank", true, nil, "0", "0", true, "FINISHED")
+		nightly["naming_schema"] = "nightly-%Y"
+		nightlyAgain := protectionTask(2, "tank", true, nil, "0", "0", true, "FINISHED")
+		nightlyAgain["naming_schema"] = "nightly-%Y"
+		weekly := protectionTask(3, "tank", true, nil, "0", "0", true, "FINISHED")
+		weekly["naming_schema"] = "weekly-%Y"
+
+		replication := protectionReplicationFixture(4, "copy", []string{"tank/a"}, "tank/copy", true, nil, 1, "FINISHED")
+		replication["naming_schema"] = "nightly-%Y"
+		replication["also_include_naming_schema"] = []any{"keep-%Y", "keep-%Y", "nightly-%Y", ""}
+
+		return protectionFixture{
+			datasets: []map[string]any{
+				protectionDatasetRowFixture("tank/a", "FILESYSTEM", 1024),
+				protectionDatasetRowFixture("tank/b", "FILESYSTEM", 1024),
+				protectionDatasetRowFixture("tank/c", "FILESYSTEM", 1024),
+			},
+			tasks:        []map[string]any{nightly, nightlyAgain, weekly},
+			replications: []map[string]any{replication},
+			snapshots: []map[string]any{
+				// One snapshot per distinct schema, each 10 hours old. The
+				// "other-2026" name matches no schema and is newer, so it must
+				// not be chosen.
+				protectionSnapshotRow("tank/a", "nightly-2026", tenHoursAgo),
+				protectionSnapshotRow("tank/a", "other-2026", protectionTestNow.Add(-time.Hour)),
+				protectionSnapshotRow("tank/b", "weekly-2026", tenHoursAgo),
+				protectionSnapshotRow("tank/c", "keep-2026", tenHoursAgo),
+			},
+		}
+	}
+
+	// The same set with each schema named once, in the order the repeats above
+	// see it: task, task, task, replication naming_schema, replication
+	// also_include_naming_schema.
+	once := func() protectionFixture {
+		nightly := protectionTask(1, "tank", true, nil, "0", "0", true, "FINISHED")
+		nightly["naming_schema"] = "nightly-%Y"
+		weekly := protectionTask(3, "tank", true, nil, "0", "0", true, "FINISHED")
+		weekly["naming_schema"] = "weekly-%Y"
+
+		replication := protectionReplicationFixture(4, "copy", []string{"tank/a"}, "tank/copy", true, nil, 1, "FINISHED")
+		replication["naming_schema"] = ""
+		replication["also_include_naming_schema"] = []any{"keep-%Y"}
+
+		fixture := withRepeats()
+		fixture.tasks = []map[string]any{nightly, weekly}
+		fixture.replications = []map[string]any{replication}
+		return fixture
+	}
+
+	got := protectionReportOf(t, withRepeats())
+	want := map[string]string{
+		"tank/a": "nightly-2026",
+		"tank/b": "weekly-2026",
+		"tank/c": "keep-2026",
+	}
+	if len(got.Datasets) != len(want) {
+		t.Fatalf("%d rows, want %d: %+v", len(got.Datasets), len(want), got.Datasets)
+	}
+	for _, row := range got.Datasets {
+		if row.NewestSnapshot != want[row.Name] {
+			t.Errorf("%s: newest_snapshot = %q, want %q", row.Name, row.NewestSnapshot, want[row.Name])
+		}
+		if row.NewestAgeHours == nil || *row.NewestAgeHours != 10 {
+			t.Errorf("%s: newest_age_hours = %v, want 10", row.Name, row.NewestAgeHours)
+		}
+	}
+
+	// Naming the same schema more than once reaches the same classification of
+	// each dataset as naming it once: the same snapshot, age, threshold and
+	// flags. The task lists differ (the repeat fixture has one more task), so
+	// they are not part of this comparison.
+	single := protectionReportOf(t, once())
+	classify := func(rows []protectionDatasetJSON) map[string]string {
+		out := make(map[string]string, len(rows))
+		for _, row := range rows {
+			age, maxAge := "nil", "nil"
+			if row.NewestAgeHours != nil {
+				age = strconv.FormatFloat(*row.NewestAgeHours, 'f', -1, 64)
+			}
+			if row.MaxAgeHours != nil {
+				maxAge = strconv.FormatFloat(*row.MaxAgeHours, 'f', -1, 64)
+			}
+			out[row.Name] = fmt.Sprintf("newest=%s age=%s max_age=%s flags=%v replicas=%v",
+				row.NewestSnapshot, age, maxAge, row.Flags, row.ReplicaOf)
+		}
+		return out
+	}
+	if gotClass, wantClass := classify(got.Datasets), classify(single.Datasets); !reflect.DeepEqual(gotClass, wantClass) {
+		t.Errorf("classification with repeated schemas = %v, want %v", gotClass, wantClass)
+	}
+}
+
+// TestProtectionReport_RepeatedEmptyNamingSchemas checks the only schema value
+// that is skipped: the empty string, repeated across tasks and replications.
+// With no other schema, the TrueNAS default auto-<timestamp> still applies and a
+// snapshot that matches no schema is not counted.
+func TestProtectionReport_RepeatedEmptyNamingSchemas(t *testing.T) {
+	fixProtectionNow(t, protectionTestNow)
+	fresh := protectionTestNow.Add(-time.Hour)
+
+	emptyTask := func(id int) map[string]any {
+		task := protectionTask(id, "tank", true, nil, "0", "0", true, "FINISHED")
+		task["naming_schema"] = ""
+		return task
+	}
+	replication := protectionReplicationFixture(3, "copy", []string{"tank/data"}, "tank/copy", true, nil, 1, "FINISHED")
+	replication["naming_schema"] = ""
+	replication["also_include_naming_schema"] = []any{"", ""}
+
+	fixture := protectionFixture{
+		datasets:     []map[string]any{protectionDatasetRowFixture("tank/data", "FILESYSTEM", 1024)},
+		tasks:        []map[string]any{emptyTask(1), emptyTask(2)},
+		replications: []map[string]any{replication},
+		snapshots: []map[string]any{
+			protectionSnapshotRow("tank/data", protectionAutoName(fresh), fresh),
+			// Newer, but no schema in the fixture names it.
+			protectionSnapshotRow("tank/data", "nightly-2026", protectionTestNow.Add(-time.Minute)),
+		},
+	}
+
+	row := protectionOnlyRow(t, fixture)
+	want := protectionAutoName(fresh)
+	if row.NewestSnapshot != want {
+		t.Errorf("newest_snapshot = %q, want the default-schema snapshot %q", row.NewestSnapshot, want)
+	}
+	if row.NewestAgeHours == nil || *row.NewestAgeHours != 1 {
+		t.Errorf("newest_age_hours = %v, want 1", row.NewestAgeHours)
+	}
+}
+
 func TestProtectionDatasetsFromRows(t *testing.T) {
 	flat := []map[string]any{
 		{"name": "tank", "type": "FILESYSTEM", "usedbydataset": map[string]any{"parsed": 0.0, "rawvalue": "0"}},
