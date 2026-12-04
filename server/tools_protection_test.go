@@ -74,6 +74,17 @@ func TestNamingSchemaRegexp(t *testing.T) {
 		{"dot does not match any character", "a.b-%Y", "axb-2026", false},
 		{"percent escape", "100%%-%Y", "100%-2026", true},
 		{"percent escape is literal", "100%%-%Y", "100x-2026", false},
+		{"utf8 literal matches", "nächtlich-%Y", "nächtlich-2026", true},
+		{"utf8 literal stays anchored", "nächtlich-%Y", "nächtlich-2026x", false},
+		{"utf8 literal is not decomposed to bytes", "nächtlich-%Y", "nÃ¤chtlich-2026", false},
+		{"regexp-significant dot next to multibyte text", "nächtlich.%Y", "nächtlich.2026", true},
+		{"dot next to multibyte text is literal", "nächtlich.%Y", "nächtlichx2026", false},
+		{"regexp-significant plus next to multibyte text", "nächtlich+%Y", "nächtlich+2026", true},
+		{"plus next to multibyte text is literal", "nächtlich+%Y", "nächtlich2026", false},
+		{"percent escape next to multibyte text", "nächtlich%%-%Y", "nächtlich%-2026", true},
+		{"trailing percent next to multibyte text", "nächtlich-%", "nächtlich-%", true},
+		{"trailing percent does not consume a missing rune", "nächtlich-%", "nächtlich-2026", false},
+		{"unknown non-ascii directive consumes one rune", "%äb", "xb", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -448,6 +459,37 @@ func TestProtectionReport_RepeatedEmptyNamingSchemas(t *testing.T) {
 	}
 	if row.NewestAgeHours == nil || *row.NewestAgeHours != 1 {
 		t.Errorf("newest_age_hours = %v, want 1", row.NewestAgeHours)
+	}
+}
+
+// TestProtectionReport_UTF8NamingSchema checks that a naming schema with a
+// non-ASCII literal keeps that literal intact, so the periodic snapshot it
+// names is the one classified as newest even when a newer unrelated snapshot
+// exists. Walking the schema byte by byte used to corrupt the literal into
+// mojibake, which matched no snapshot and left newest_snapshot empty.
+func TestProtectionReport_UTF8NamingSchema(t *testing.T) {
+	fixProtectionNow(t, protectionTestNow)
+	tenHoursAgo := protectionTestNow.Add(-10 * time.Hour)
+
+	task := protectionTask(1, "tank/data", true, nil, "0", "0", true, "FINISHED")
+	task["naming_schema"] = "nächtlich-%Y"
+
+	fixture := protectionFixture{
+		datasets: []map[string]any{protectionDatasetRowFixture("tank/data", "FILESYSTEM", 1024)},
+		tasks:    []map[string]any{task},
+		snapshots: []map[string]any{
+			protectionSnapshotRow("tank/data", "nächtlich-2026", tenHoursAgo),
+			// Newer, but no schema names it: it must not be chosen.
+			protectionSnapshotRow("tank/data", "täglich-2026", protectionTestNow.Add(-time.Hour)),
+		},
+	}
+
+	row := protectionOnlyRow(t, fixture)
+	if want := "nächtlich-2026"; row.NewestSnapshot != want {
+		t.Errorf("newest_snapshot = %q, want the UTF-8 schema snapshot %q", row.NewestSnapshot, want)
+	}
+	if row.NewestAgeHours == nil || *row.NewestAgeHours != 10 {
+		t.Errorf("newest_age_hours = %v, want 10", row.NewestAgeHours)
 	}
 }
 
