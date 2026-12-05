@@ -1,0 +1,7 @@
+{
+  "date": "2026-12-05",
+  "scope": "ci",
+  "correction": "Read the build job's matrix siblings and bind build, strategy, matrix and include to direct children at their own key indent, so a matrix axis, an exclude list, a duplicate include or a nested matrix fails the parity gate instead of passing with the include pairs.",
+  "evidence": "bketelsen/truenas-mcp#117, owner review of head e0906722 on branch ci/check-build-target-parity",
+  "promoted_to": "test/check-build-targets.test.mjs"
+}

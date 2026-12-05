@@ -1,0 +1,7 @@
+{
+  "date": "2026-12-05",
+  "scope": "ci",
+  "correction": "Join recipe lines by trailing-backslash parity before reading build pairs, and reject a duplicate or double-colon ci rule, so a build line swallowed by a continuation or replaced by an overriding recipe cannot pass the parity gate.",
+  "evidence": "bketelsen/truenas-mcp#117, blind review round 1 of head 13d9b5e on branch ci/check-build-target-parity",
+  "promoted_to": "test/check-build-targets.test.mjs"
+}

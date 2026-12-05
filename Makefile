@@ -1,4 +1,4 @@
-.PHONY: all build install run clean fmt vet lint lint-version-check test test-cover tidy check verify-static verify-template verify ci test-scripts completions manpages release-check snapshot bump help site site-serve
+.PHONY: all build install run clean fmt vet lint lint-version-check test test-cover tidy check verify-static verify-template verify check-build-targets ci test-scripts completions manpages release-check snapshot bump help site site-serve
 
 # Build variables
 BINARY     := truenas-mcp
@@ -99,7 +99,7 @@ tidy:
 ## check: Developer gate: fmt, then the verify gate's static checks (lint and template included), then race tests
 check: fmt verify-static test
 
-## verify-static: The non-mutating static checks inside verify (tidy diff, vet, gofmt -l, exact-pin lint, template gate)
+## verify-static: The non-mutating static checks inside verify (tidy diff, vet, gofmt -l, exact-pin lint, template gate, build-target parity)
 verify-static:
 	@echo "==> verify: go.mod is tidy"
 	$(GO) mod tidy -diff
@@ -114,6 +114,13 @@ verify-static:
 	golangci-lint run
 	@echo "==> verify: template, docs index, risk paths, corrections, vendored copies"
 	$(MAKE) verify-template
+	@echo "==> verify: the ci cross-builds and the hosted build matrix list the same targets"
+	$(MAKE) check-build-targets
+
+## check-build-targets: Fail unless the `ci` recipe's cross-builds and the hosted `build` job's matrix list the same GOOS/GOARCH pairs (needs Node.js 22 or later)
+check-build-targets:
+	@if [ "$(NODE_MAJOR)" = "" ] || [ "$(NODE_MAJOR)" -lt 22 ]; then echo "FAIL: check-build-targets requires Node.js 22 or later (found: $$(node --version 2>/dev/null || echo missing)); run: mise install"; exit 1; fi
+	node scripts/check-build-targets.mjs
 
 ## verify-template: Check the agent surfaces, docs index, risk paths, corrections and vendored copies (needs Node.js 22 or later)
 verify-template:
@@ -131,7 +138,7 @@ verify: verify-static
 test-scripts:
 	./scripts/check-gofmt_test.sh
 
-## ci: Run the credential-free CI gate (the verify target, then race tests, cross-builds and the corrections check with BASE)
+## ci: Run the credential-free CI gate (the verify target, which includes the build-target parity check, then race tests, cross-builds and the corrections check with BASE)
 ci: verify
 	@if [ -n "$(BASE)" ]; then node scripts/check-corrections.mjs --base "$(BASE)"; fi
 	@echo "==> race detector"
