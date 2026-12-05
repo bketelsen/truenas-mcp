@@ -6,13 +6,9 @@
 // is named. The scan fails closed: an unreadable recipe line, a matrix sibling
 // that could add targets, or an empty list is reported, never skipped.
 //
-// The scan is deliberately narrow: only the `ci` recipe of the Makefile and
-// only the `build` job of .github/workflows/ci.yml are parsed, so a pair
-// declared anywhere else (a release config, a test fixture) is not a second
-// source of truth for this check. The YAML side is bound to direct children at
-// the block's own key indent, so `build -> strategy -> matrix -> include` is
-// read exactly, and a `matrix:` nested in a step or a shell string is never
-// mistaken for the job's own.
+// Only the `ci` recipe and the `build` job are parsed, so a pair declared
+// elsewhere is not a second source of truth. The YAML side reads direct
+// children only, so a `matrix:` nested in a step is never the job's own.
 import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -47,69 +43,46 @@ const commentOnly = /^\s*#/;
 const mappingLine = /^\s*([A-Za-z0-9_.-]+):(.*)$/;
 
 // oddTrailingBackslashes reports whether a recipe line continues onto the next
-// physical line, which happens exactly when its trailing backslash count is
-// odd: `\\` ends the command, `\` continues it. Make keeps the
-// backslash-newline for the shell, which removes it, so the continuation is an
-// argument of the command above, never a command of its own.
+// one: an odd trailing backslash count continues, an even one ends the line.
 function oddTrailingBackslashes(line) {
   return /[\\]*$/.exec(line)[0].length % 2 === 1;
 }
 
-// ciRuleLines returns every rule header that defines the literal target `ci`,
-// as { line, targets, doubleColon } entries. Make accepts a rule header indented
-// with spaces before the colon (`ci:`, `ci :`, `  ci:`) and a multi-target
-// header (`ci extra:`), and a later header replaces the earlier recipe, so all
-// of those shapes are found here. A line starting with a tab is a recipe
-// command, never a rule; a variable assignment and a prerequisite list are
-// excluded by the target/colon/whitespace shape.
+// ciRuleHeads returns every rule header that defines the literal target `ci`,
+// as { line, index, targets, doubleColon, inline } entries. Make accepts a
+// header indented with spaces (`  ci:`), a header with no space after the colon
+// (`ci:verify`, `ci:;@true`) and a multi-target header (`ci extra:`), and a
+// later header replaces the earlier recipe, so all of those shapes are found.
+// A tab-indented line is a recipe command, never a rule.
 function ciRuleHeads(lines) {
   const found = [];
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (line.startsWith("\t")) continue;
-    const header = /^[ ]*([^\t:#=]+(?:[ \t]+[^\t:#=]+)*?)[ \t]*(::?)(?=[ \t]|$)/.exec(line);
+    const header = /^[ ]*([^\t:#=]+(?:[ \t]+[^\t:#=]+)*?)[ \t]*(::?)(.*)$/.exec(line);
     if (!header) continue;
+    const rest = header[3].trim();
+    if (rest.startsWith("=")) continue; // a `:=` assignment, not a rule
     const targets = header[1].trim().split(/[ \t]+/);
     if (!targets.includes("ci")) continue;
-    found.push({ line: i + 1, index: i, targets, doubleColon: header[2] === "::" });
+    found.push({ line: i + 1, index: i, targets, doubleColon: header[2] === "::", inline: rest.includes(";") });
   }
   return found;
 }
 
-// makeRecipe returns the logical recipe commands of the rule defined at
-// `start` as { line, text } entries, joined the way make runs them: a command
-// with an odd trailing backslash continues on the next physical line, so that
-// line is not a recipe command of its own. The reported line is the command's
-// first physical line. A line that is neither blank, a comment nor
-// tab-indented ends the recipe.
-function makeRecipe(lines, start) {
-  const physical = [];
-  for (let i = start + 1; i < lines.length; i++) {
-    const line = lines[i];
-    if (line.startsWith("\t")) {
-      physical.push({ line: i + 1, text: line.slice(1) });
-      continue;
-    }
-    if (line.trim() === "" || commentOnly.test(line)) continue;
-    break;
-  }
-  const recipe = [];
-  for (let i = 0; i < physical.length; i++) {
-    const first = physical[i];
-    let text = first.text;
-    while (oddTrailingBackslashes(text) && i + 1 < physical.length) {
-      text = text.slice(0, -1) + physical[++i].text;
-    }
-    recipe.push({ line: first.line, text });
-  }
-  return recipe;
+// failContinuation reports a recipe continuation, which the check refuses to
+// interpret: make gives the continued text to the command (or the comment)
+// above, so a GOOS/GOARCH build on it is not a cross-build of its own.
+function failContinuation(file, line) {
+  fail(
+    file,
+    line,
+    "unsupported recipe continuation (odd trailing backslash): the continued line belongs to the command or comment above, so a build there is not a separate cross-build",
+  );
 }
 
-// crossBuildPair returns the GOOS/GOARCH pair of 1 `make ci` cross-build line,
-// or null when the line is not a cross-build. The only supported form is
-// `GOOS=<os> GOARCH=<arch> $(MAKE) build` in either assignment order; any
-// other build invocation that carries a target variable is reported instead
-// of being guessed at.
+// crossBuildPair returns the GOOS/GOARCH pair of 1 `make ci` cross-build line
+// (`GOOS=<os> GOARCH=<arch> $(MAKE) build`, either order), or null otherwise.
 function crossBuildPair(text) {
   const trimmed = text.trim().replace(/^@/, "");
   const pair = /^(?:GOOS=(\S+)\s+GOARCH=(\S+)|GOARCH=(\S+)\s+GOOS=(\S+))\s+\$\(MAKE\)\s+build$/.exec(trimmed);
@@ -124,7 +97,7 @@ function mightBeBuild(text) {
 
 // localPairs returns the set of GOOS/GOARCH pairs the `ci` recipe builds.
 function localPairs(file, text) {
-  const lines = text.split("\n");
+  const lines = text.split(/\r?\n/);
   const rules = ciRuleHeads(lines);
   if (rules.length === 0) {
     fail(file, null, "no `ci:` target: the local cross-build list cannot be read");
@@ -143,6 +116,10 @@ function localPairs(file, text) {
     fail(file, rule.line, "unsupported `ci::` rule: a double-colon target keeps its own recipe set, so it cannot be compared");
     return new Map();
   }
+  if (rule.inline) {
+    fail(file, rule.line, "unsupported inline `ci` recipe (after `;`): the recipe is not an indented block, so its builds cannot be read");
+    return new Map();
+  }
   if (rule.targets.length !== 1) {
     fail(
       file,
@@ -151,9 +128,27 @@ function localPairs(file, text) {
     );
     return new Map();
   }
-  const recipe = makeRecipe(lines, rule.index);
+  // Physical recipe lines only: a continuation is reported, never joined.
+  const recipe = [];
+  for (let i = rule.index + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.startsWith("\t")) {
+      recipe.push({ line: i + 1, text: line.slice(1) });
+      continue;
+    }
+    if (line.trim() === "") continue;
+    if (commentOnly.test(line)) {
+      if (oddTrailingBackslashes(line)) failContinuation(file, i + 1);
+      continue;
+    }
+    break;
+  }
   const pairs = new Map();
   for (const { line, text: recipeLine } of recipe) {
+    if (oddTrailingBackslashes(recipeLine)) {
+      failContinuation(file, line);
+      continue;
+    }
     if (commentOnly.test(recipeLine.trim()) || recipeLine.trim() === "") continue;
     const pair = crossBuildPair(recipeLine);
     if (pair !== null) {

@@ -1,14 +1,9 @@
-// Guard (issue #117): `make ci` cross-builds and the hosted `build` job's
-// strategy.matrix.include must list the same GOOS/GOARCH pairs. Each test
-// builds a minimal fixture, runs scripts/check-build-targets.mjs against it
-// and asserts the exit status and the named output; the second-to-last test
-// runs the checker against this repository and the last asserts the gate is
-// wired into `make verify`.
-//
-// The matrix shape cases come from the owner's review of head e0906722: a
-// matrix axis (`goos: [freebsd]`), an `exclude` list, a second `include` and a
-// nested `matrix:` are shapes the check does not read, so each must fail
-// explicitly instead of passing with the 4 include pairs.
+// Guard (issue #117): `make ci` cross-builds and the hosted build matrix's
+// include list must hold the same GOOS/GOARCH pairs. Each test runs
+// scripts/check-build-targets.mjs on a minimal fixture and asserts the exit
+// status and the named output. Review cases: a matrix axis, `exclude`, a second
+// `include` and a nested `matrix:` are shapes the check cannot read, so each
+// must fail explicitly instead of passing with the 4 include pairs.
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -257,76 +252,83 @@ test("a workflow without a build job fails instead of passing silently", () => {
   assert.match(result.output, /no `build` job/);
 });
 
-// The recipe-shape cases come from the blind review round 1 of head 13d9b5e:
-// make runs a tab-indented line continued by a trailing backslash as part of
-// the command above, and it runs the last of 2 `ci` rules, so counting either
-// physical line as a build pair passes while the hosted pairs are not built.
-test("a build line continued from an echo is not counted", () => {
-  const makefile = [
-    "ci: verify",
-    "\t@echo verify",
-    '\t@echo "skipping cross-builds" \\',
-    "\tGOOS=linux GOARCH=amd64 $(MAKE) build",
-    ...buildLines.slice(1).map((line) => `\t${line}`),
+// Review-round cases: a continued line belongs to the command or comment above,
+// make accepts a space-indented or space-free header, and keeps the last `ci`
+// recipe. Each case names itself in its assertions.
+test("the ci recipe and rule shapes make runs are read or rejected exactly", () => {
+  const tabbed = (lines) => lines.map((line) => `\t${line}`);
+  const recipe = ["ci: verify", ...tabbed(buildLines), "", "verify:", "\t@true", ""];
+  const override = (header, lines = ["GOOS=linux GOARCH=amd64 $(MAKE) build"]) => [
+    ...recipe,
+    header,
+    ...tabbed(lines),
     "",
-    "verify:",
-    "\t@true",
-    "",
-  ].join("\n");
-  const result = run(fixture({ makefile }));
-  assert.notEqual(result.status, 0);
-  assert.match(result.output, /unsupported cross-build line/);
-  assert.doesNotMatch(result.output, /4 GOOS\/GOARCH pairs match/);
-});
-
-test("an even number of trailing backslashes does not continue the line", () => {
-  const makefile = [
-    "ci: verify",
-    "\t@echo verify",
-    "\t@echo a\\\\",
-    ...buildLines.map((line) => `\t${line}`),
-    "",
-    "verify:",
-    "\t@true",
-    "",
-  ].join("\n");
-  const result = run(fixture({ makefile }));
-  assert.equal(result.status, 0, result.output);
-  assert.match(result.output, /4 GOOS\/GOARCH pairs match/);
-});
-
-// GNU Make warns and keeps the last recipe for `ci`, so every header shape it
-// accepts that replaces the earlier rule must fail here: an indented header
-// (`  ci:`) and a multi-target header (`ci extra:`) included. A header it does
-// not read (a multi-target rule alone, `ci::`) fails too, and the leading-space
-// form alone is still read correctly.
-test("a second or unsupported ci rule header fails instead of reading the first recipe", () => {
-  const firstRule = ["ci: verify", ...buildLines.map((line) => `\t${line}`), "", "verify:", "\t@true", ""];
+  ];
+  const crlf = recipe.join("\n").replaceAll("\n", "\r\n");
   const cases = [
-    { name: "exact duplicate", second: "ci: verify", expect: /duplicate `ci` rule "ci" \(also at line 1\)/ },
-    { name: "space before the colon", second: "ci : verify", expect: /duplicate `ci` rule/ },
-    { name: "leading spaces", second: "  ci: verify", expect: /duplicate `ci` rule/ },
-    { name: "multi-target rule", second: "ci extra: verify", expect: /duplicate `ci` rule "ci extra" \(also at line 1\)/ },
-    { name: "double-colon rule", first: "ci:: verify", expect: /unsupported `ci::` rule/ },
-    { name: "multi-target rule alone", first: "ci extra: verify", expect: /unsupported multi-target `ci` rule/ },
+    {
+      name: "column-zero comment continued onto a build",
+      makefile: [
+        "ci: verify",
+        ...tabbed(buildLines.slice(0, 1)),
+        "# note \\",
+        ...tabbed(buildLines.slice(1)),
+        "",
+        "verify:",
+        "\t@true",
+        "",
+      ],
+      expect: /unsupported recipe continuation/,
+    },
+    {
+      name: "CRLF build line continued from an echo",
+      makefile: ["ci: verify", '\t@echo "skip" \\', ...tabbed(buildLines), "", "verify:", "\t@true", ""]
+        .join("\n")
+        .replaceAll("\n", "\r\n"),
+      expect: /unsupported recipe continuation/,
+    },
+    {
+      name: "build line continued from an echo",
+      makefile: ["ci: verify", '\t@echo "skip" \\', ...tabbed(buildLines), "", "verify:", "\t@true", ""],
+      expect: /unsupported recipe continuation/,
+    },
+    {
+      name: "even trailing backslashes",
+      makefile: ["ci: verify", "\t@echo a\\\\", ...tabbed(buildLines), "", "verify:", "\t@true", ""],
+      expectOk: true,
+    },
+    { name: "duplicate ci:verify", makefile: override("ci:verify"), expect: /duplicate `ci` rule "ci"/ },
+    { name: "duplicate ci:;@true", makefile: override("ci:;@true", ["@true"]), expect: /duplicate `ci` rule/ },
+    { name: "duplicate with spaces before the colon", makefile: override("ci : verify"), expect: /duplicate `ci` rule/ },
+    { name: "duplicate with leading spaces", makefile: override("  ci: verify"), expect: /duplicate `ci` rule/ },
+    { name: "duplicate multi-target rule", makefile: override("ci extra: verify"), expect: /duplicate `ci` rule "ci extra"/ },
+    {
+      name: "double-colon rule alone",
+      makefile: ["ci:: verify", ...tabbed(buildLines), "", "verify:", "\t@true", ""],
+      expect: /unsupported `ci::` rule/,
+    },
+    {
+      name: "inline recipe alone",
+      makefile: ["ci: verify ; GOOS=freebsd GOARCH=amd64 $(MAKE) build", ""],
+      expect: /unsupported inline `ci` recipe/,
+    },
+    {
+      name: "multi-target rule alone",
+      makefile: ["ci extra: verify", ...tabbed(buildLines), "", "verify:", "\t@true", ""],
+      expect: /unsupported multi-target `ci` rule/,
+    },
     {
       name: "leading spaces alone",
-      first: "  ci: verify",
+      makefile: ["  ci: verify", ...tabbed(buildLines), "", "verify:", "\t@true", ""],
       expectOk: true,
     },
   ];
   for (const item of cases) {
-    const makefile = [
-      ...(item.first === undefined ? firstRule : [item.first, ...buildLines.map((line) => `\t${line}`), ""]),
-      "verify:",
-      "\t@true",
-      "",
-      ...(item.second === undefined ? [] : [item.second, "\tGOOS=linux GOARCH=amd64 $(MAKE) build", ""]),
-    ].join("\n");
+    const makefile = Array.isArray(item.makefile) ? item.makefile.join("\n") : (item.makefile ?? crlf);
     const result = run(fixture({ makefile }));
     if (item.expectOk) {
       assert.equal(result.status, 0, `${item.name}: ${result.output}`);
-      assert.match(result.output, /4 GOOS\/GOARCH pairs match/, `${item.name}: ${result.output}`);
+      assert.match(result.output, /4 GOOS\/GOARCH pairs match/, item.name);
       continue;
     }
     assert.notEqual(result.status, 0, `${item.name} must fail: ${result.output}`);
