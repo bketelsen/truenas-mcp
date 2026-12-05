@@ -337,6 +337,41 @@ test("the ci recipe and rule shapes make runs are read or rejected exactly", () 
   }
 });
 
+// Final review cases: a Make conditional, a recursive make call or an extra
+// ci prerequisite can add a pair the hosted matrix does not list, so each must
+// fail rather than pass with the 4 direct pairs.
+test("a conditional or an indirect build in the ci recipe fails", () => {
+  const tabbed = (lines) => lines.map((line) => `\t${line}`);
+  const makefile = (body, header = "ci: verify") => [header, ...body, "", "verify:", "\t@true", ""].join("\n");
+  const helper = ["cross-build-freebsd:", "\tGOOS=freebsd GOARCH=amd64 $(MAKE) build", ""].join("\n");
+  const fifth = "\tGOOS=freebsd GOARCH=amd64 $(MAKE) build";
+  for (const conditional of ["ifeq ($(shell uname -s),Linux)", "  ifdef CI", "ifndef CI", "else"]) {
+    const body = [...tabbed(buildLines), conditional, fifth, "endif"];
+    const result = run(fixture({ makefile: makefile(body) }));
+    assert.notEqual(result.status, 0, `conditional ${JSON.stringify(conditional)} must fail: ${result.output}`);
+    assert.match(result.output, /unsupported Make conditional inside the `ci` recipe/, conditional);
+    assert.doesNotMatch(result.output, /4 GOOS\/GOARCH pairs match/, conditional);
+  }
+  const cases = [
+    {
+      name: "recursive helper command",
+      makefile: makefile(["\t$(MAKE) cross-build-freebsd", ...tabbed(buildLines)]) + helper,
+      expect: /unsupported cross-build line "\$\(MAKE\) cross-build-freebsd"/,
+    },
+    {
+      name: "helper prerequisite",
+      makefile: makefile(tabbed(buildLines), "ci: verify cross-build-freebsd") + helper,
+      expect: /unsupported `ci` prerequisite\(s\) "cross-build-freebsd"/,
+    },
+  ];
+  for (const item of cases) {
+    const result = run(fixture({ makefile: item.makefile }));
+    assert.notEqual(result.status, 0, `${item.name} must fail: ${result.output}`);
+    assert.match(result.output, item.expect, item.name);
+    assert.doesNotMatch(result.output, /4 GOOS\/GOARCH pairs match/, item.name);
+  }
+});
+
 // The parity check only guards anything while `make verify` (the hosted
 // Verify job's command) runs it, so the wiring is asserted here: a Makefile
 // revert removes the call and this test fails with the missing wiring named.

@@ -1,0 +1,7 @@
+{
+  "date": "2026-12-05",
+  "scope": "ci",
+  "correction": "While reading the ci recipe, reject every Make conditional directive, every recursive $(MAKE) call except the direct GOOS/GOARCH build line, and every ci prerequisite other than verify, so a conditional branch, a helper target or a helper prerequisite cannot add a pair the hosted matrix does not list.",
+  "evidence": "bketelsen/truenas-mcp#117, final review of head 951dc90 on branch ci/check-build-target-parity",
+  "promoted_to": "test/check-build-targets.test.mjs"
+}

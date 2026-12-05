@@ -65,7 +65,7 @@ function ciRuleHeads(lines) {
     if (rest.startsWith("=")) continue; // a `:=` assignment, not a rule
     const targets = header[1].trim().split(/[ \t]+/);
     if (!targets.includes("ci")) continue;
-    found.push({ line: i + 1, index: i, targets, doubleColon: header[2] === "::", inline: rest.includes(";") });
+    found.push({ line: i + 1, index: i, targets, rest, doubleColon: header[2] === "::", inline: rest.includes(";") });
   }
   return found;
 }
@@ -92,7 +92,7 @@ function crossBuildPair(text) {
 
 function mightBeBuild(text) {
   const trimmed = text.trim().replace(/^@/, "");
-  return /\$\(MAKE\)\s+build\b/.test(trimmed) || /\bGOOS=|\bGOARCH=/.test(trimmed);
+  return /\$[({]MAKE[)}]/.test(trimmed) || /\bGOOS=|\bGOARCH=/.test(trimmed);
 }
 
 // localPairs returns the set of GOOS/GOARCH pairs the `ci` recipe builds.
@@ -128,6 +128,19 @@ function localPairs(file, text) {
     );
     return new Map();
   }
+  const extraPrerequisites = rule.rest
+    .replace(/\s+#.*$/, "")
+    .trim()
+    .split(/[ \t]+/)
+    .filter((word) => word !== "" && word !== "verify");
+  if (extraPrerequisites.length > 0) {
+    fail(
+      file,
+      rule.line,
+      `unsupported \`ci\` prerequisite(s) ${JSON.stringify(extraPrerequisites.join(" "))}: only verify is read, and another prerequisite could build a pair`,
+    );
+    return new Map();
+  }
   // Physical recipe lines only: a continuation is reported, never joined.
   const recipe = [];
   for (let i = rule.index + 1; i < lines.length; i++) {
@@ -139,6 +152,14 @@ function localPairs(file, text) {
     if (line.trim() === "") continue;
     if (commentOnly.test(line)) {
       if (oddTrailingBackslashes(line)) failContinuation(file, i + 1);
+      continue;
+    }
+    if (/^[ \t]*(?:ifeq|ifneq|ifdef|ifndef|else|endif)\b/.test(line)) {
+      fail(
+        file,
+        i + 1,
+        `unsupported Make conditional inside the \`ci\` recipe ${JSON.stringify(line.trim())}: a conditional branch can add a build the hosted matrix does not list`,
+      );
       continue;
     }
     break;
@@ -159,7 +180,7 @@ function localPairs(file, text) {
       fail(
         file,
         line,
-        `unsupported cross-build line ${JSON.stringify(recipeLine.trim())}: expected \`GOOS=<os> GOARCH=<arch> $(MAKE) build\``,
+        `unsupported cross-build line ${JSON.stringify(recipeLine.trim())}: expected \`GOOS=<os> GOARCH=<arch> $(MAKE) build\`; a recursive make call or another target could add a pair`,
       );
     }
   }
