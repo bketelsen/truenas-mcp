@@ -28,6 +28,11 @@
       "why": "governance: the corrections validation gate"
     },
     {
+      "glob": "scripts/check-build-targets.mjs",
+      "level": "L2",
+      "why": "governance: the build-target parity gate over the ci recipe and the hosted build matrix"
+    },
+    {
       "glob": "scripts/lib/**",
       "level": "L2",
       "why": "governance: the vendored risk-path validator and matcher"
