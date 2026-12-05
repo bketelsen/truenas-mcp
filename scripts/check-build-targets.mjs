@@ -3,13 +3,16 @@
 // `make ci` recipe cross-builds must equal the pairs in the hosted `build`
 // job's `strategy.matrix.include`. The two lists are compared as sets, so
 // order does not matter, and 1 pair missing on either side fails the gate and
-// is named. The scan fails closed: an unreadable recipe line, a missing
-// matrix item key or an empty list is reported, never skipped.
+// is named. The scan fails closed: an unreadable recipe line, a matrix sibling
+// that could add targets, or an empty list is reported, never skipped.
 //
 // The scan is deliberately narrow: only the `ci` recipe of the Makefile and
 // only the `build` job of .github/workflows/ci.yml are parsed, so a pair
 // declared anywhere else (a release config, a test fixture) is not a second
-// source of truth for this check.
+// source of truth for this check. The YAML side is bound to direct children at
+// the block's own key indent, so `build -> strategy -> matrix -> include` is
+// read exactly, and a `matrix:` nested in a step or a shell string is never
+// mistaken for the job's own.
 import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -41,6 +44,7 @@ function fail(file, line, message) {
 }
 
 const commentOnly = /^\s*#/;
+const mappingLine = /^\s*([A-Za-z0-9_.-]+):(.*)$/;
 
 // makeRecipe returns the recipe lines of the first `<target>:` rule as
 // { line, text } entries, or null when the target is not defined. A line that
@@ -126,86 +130,148 @@ function indentOf(line) {
   return /^ */.exec(line)[0].length;
 }
 
-// findBlock returns the indices of the lines of the block under the first
-// `<key>:` line at or after `from`, deeper than `parentIndent`, or null.
-function findKey(texts, from, to, key, parentIndent) {
-  for (let i = from; i < to; i++) {
-    const line = texts[i];
+// blockRange returns the exclusive end index of the block under the key line
+// at `index`: the index of the first later line that is neither blank nor a
+// comment and is indented at most `parentIndent`.
+function blockRange(types, index, limit, parentIndent) {
+  for (let i = index + 1; i < limit; i++) {
+    const line = types[i];
     if (line.trim() === "" || commentOnly.test(line)) continue;
-    if (indentOf(line) <= parentIndent) continue;
-    if (new RegExp(`^\\s*${key}:\\s*(?:#.*)?$`).test(line)) return i;
+    if (indentOf(line) <= parentIndent) return i;
   }
-  return null;
+  return limit;
 }
 
-function blockEnd(texts, start, to, parentIndent) {
-  let end = start + 1;
-  for (let i = start + 1; i < to; i++) {
-    const line = texts[i];
+// directChildren returns the direct children of the block under the key line
+// at `index` as { end, indent, entries }, plus a problem for every line that is
+// not a direct child mapping key. An entry is { key, line, index, raw } in file
+// order. A line deeper than the block's key indent belongs to the entry above
+// it; a line between the parent's indent and that key indent is reported. A
+// nested `matrix:` therefore can never stand in for the job's own key.
+function directChildren(types, index, limit, parentIndent) {
+  const end = blockRange(types, index, limit, parentIndent);
+  const entries = [];
+  const found = [];
+  let indent = null;
+  for (let i = index + 1; i < end; i++) {
+    const line = types[i];
     if (line.trim() === "" || commentOnly.test(line)) continue;
-    if (indentOf(line) <= parentIndent) break;
-    end = i + 1;
+    const at = indentOf(line);
+    if (indent === null) indent = at;
+    if (at === indent) {
+      const entry = mappingLine.exec(line);
+      if (!entry) {
+        found.push({ line: i + 1, message: `unsupported line at the block's key indent ${indent}: ${JSON.stringify(line.trim())}` });
+        continue;
+      }
+      entries.push({ key: entry[1], line: i + 1, index: i, raw: entry[2] });
+    } else if (at < indent) {
+      found.push({ line: i + 1, message: `unexpected indent ${at}: the block's keys are at indent ${indent}` });
+    } else if (entries.length === 0) {
+      found.push({ line: i + 1, message: `indented content before the block's first key: ${JSON.stringify(line.trim())}` });
+    }
   }
-  return end;
+  return { end, indent, entries, problems: found };
+}
+
+function reportProblems(file, found) {
+  for (const problem of found) fail(file, problem.line, problem.message);
+}
+
+// onlyKeys reports every direct child of `children` whose key is not in
+// `allowed`, so a sibling that the check cannot read fails instead of being
+// silently ignored.
+function onlyKeys(file, children, allowed, where, why) {
+  for (const entry of children.entries) {
+    if (!allowed.includes(entry.key)) {
+      fail(file, entry.line, `unsupported key ${JSON.stringify(entry.key)} in ${where}: ${why}`);
+    }
+  }
+}
+
+// singleKey returns the only direct child named `key`, or null after reporting a
+// missing or duplicate key. A non-empty inline value is reported too: the check
+// reads a block, and an inline flow value is a shape it does not interpret.
+function singleKey(file, children, key, where, ownerLine) {
+  const matches = children.entries.filter((entry) => entry.key === key);
+  if (matches.length === 0) {
+    fail(file, ownerLine, `${where} has no \`${key}:\` block`);
+    return null;
+  }
+  if (matches.length > 1) {
+    fail(file, matches[1].line, `duplicate \`${key}\` in ${where}: ${matches.length} blocks`);
+    return null;
+  }
+  const entry = matches[0];
+  if (yamlScalar(entry.raw) !== "") {
+    fail(file, entry.line, `\`${key}\` in ${where} must be an indented block, not ${JSON.stringify(yamlScalar(entry.raw))}`);
+    return null;
+  }
+  return entry;
 }
 
 // hostedPairs returns the set of GOOS/GOARCH pairs of the `build` job's
 // strategy.matrix.include list.
 function hostedPairs(file, text) {
   const types = text.split("\n");
-  let jobs = null;
-  for (let i = 0; i < types.length; i++) {
-    if (/^jobs:\s*(?:#.*)?$/.test(types[i])) {
-      jobs = i;
-      break;
-    }
-  }
-  if (jobs === null) {
+  const jobs = types.findIndex((line) => /^jobs:\s*(?:#.*)?$/.test(line));
+  if (jobs === -1) {
     fail(file, null, "no top-level `jobs:` block: the hosted build matrix cannot be read");
     return new Map();
   }
-  const jobsEnd = blockEnd(types, jobs, types.length, 0);
-  let job = null;
-  for (let i = jobs + 1; i < jobsEnd; i++) {
-    const line = types[i];
-    if (line.trim() === "" || commentOnly.test(line)) continue;
-    if (/^\s{2}(?:"build"|'build'|build):\s*(?:#.*)?$/.test(line)) {
-      job = i;
-      break;
-    }
-  }
-  if (job === null) {
+  const top = directChildren(types, jobs, types.length, 0);
+  reportProblems(file, top.problems);
+
+  const builds = top.entries.filter((entry) => entry.key === "build");
+  if (builds.length === 0) {
     fail(file, null, "no `build` job under `jobs:`: the hosted build matrix cannot be read");
     return new Map();
   }
-  const jobEnd = blockEnd(types, job, jobsEnd, 2);
-  const strategy = findKey(types, job + 1, jobEnd, "strategy", 2);
-  if (strategy === null) {
-    fail(file, job + 1, "the `build` job has no `strategy:` block");
+  if (builds.length > 1) {
+    fail(file, builds[1].line, `duplicate \`build\` job under \`jobs:\`: ${builds.length} blocks`);
     return new Map();
   }
-  const strategyEnd = blockEnd(types, strategy, jobEnd, indentOf(types[strategy]));
-  const matrix = findKey(types, strategy + 1, strategyEnd, "matrix", indentOf(types[strategy]));
-  if (matrix === null) {
-    fail(file, strategy + 1, "the `build` job's `strategy:` has no `matrix:` block");
-    return new Map();
-  }
-  const matrixEnd = blockEnd(types, matrix, strategyEnd, indentOf(types[matrix]));
-  const include = findKey(types, matrix + 1, matrixEnd, "include", indentOf(types[matrix]));
-  if (include === null) {
-    fail(file, matrix + 1, "the `build` job's `matrix:` has no `include:` list");
-    return new Map();
-  }
-  const includeEnd = blockEnd(types, include, matrixEnd, indentOf(types[include]));
+  const job = builds[0];
 
-  // Every non-blank, non-comment line of the include block must be a list
-  // item at 1 consistent indent, so an unsupported shape is reported.
+  const jobChildren = directChildren(types, job.index, top.end, top.indent);
+  reportProblems(file, jobChildren.problems);
+  const strategy = singleKey(file, jobChildren, "strategy", "the `build` job", job.line);
+  if (strategy === null) return new Map();
+
+  const strategyChildren = directChildren(types, strategy.index, jobChildren.end, jobChildren.indent);
+  reportProblems(file, strategyChildren.problems);
+  onlyKeys(
+    file,
+    strategyChildren,
+    ["matrix"],
+    "the `build` job's `strategy:`",
+    "only `matrix` is read, so another key could hide a target list the check never sees",
+  );
+  const matrix = singleKey(file, strategyChildren, "matrix", "the `build` job's `strategy:`", strategy.line);
+  if (matrix === null) return new Map();
+
+  const matrixChildren = directChildren(types, matrix.index, strategyChildren.end, strategyChildren.indent);
+  reportProblems(file, matrixChildren.problems);
+  onlyKeys(
+    file,
+    matrixChildren,
+    ["include"],
+    "the `build` job's `matrix:`",
+    "an axis, `exclude` or a second `include` changes the hosted targets, and only `include` is read",
+  );
+  const include = singleKey(file, matrixChildren, "include", "the `build` job's `matrix:`", matrix.line);
+  if (include === null) return new Map();
+
+  // Every line of the include list is a `- ` item at 1 consistent indent, and
+  // each item's keys are deeper than the item itself.
+  const includeEnd = blockRange(types, include.index, matrixChildren.end, matrixChildren.indent);
   const items = [];
   let itemIndent = null;
-  for (let i = include + 1; i < includeEnd; i++) {
+  for (let i = include.index + 1; i < includeEnd; i++) {
     const line = types[i];
     if (line.trim() === "" || commentOnly.test(line)) continue;
     const indent = indentOf(line);
+    if (indent <= matrixChildren.indent) continue; // a matrix key: reported above
     const isItem = /^\s*-(?:\s|$)/.test(line);
     if (isItem) {
       if (itemIndent === null) itemIndent = indent;
@@ -213,12 +279,17 @@ function hostedPairs(file, text) {
         fail(file, i + 1, `unsupported matrix item indent ${indent}, expected ${itemIndent}`);
         continue;
       }
-      items.push({ line: i + 1, keys: [] });
+      const item = { line: i + 1, keys: [] };
+      items.push(item);
       const inline = line.slice(indent + 1);
-      if (inline.trim() !== "") items[items.length - 1].keys.push({ line: i + 1, text: inline });
+      if (inline.trim() !== "") item.keys.push({ line: i + 1, text: inline });
       continue;
     }
-    if (items.length === 0 || indent <= itemIndent) {
+    if (items.length === 0 || itemIndent === null) {
+      fail(file, i + 1, `unsupported line before the matrix include list's first item: ${JSON.stringify(line.trim())}`);
+      continue;
+    }
+    if (indent <= itemIndent) {
       fail(file, i + 1, `unsupported line in the matrix include list: ${JSON.stringify(line.trim())}`);
       continue;
     }
@@ -233,7 +304,7 @@ function hostedPairs(file, text) {
   for (const item of items) {
     const values = new Map();
     for (const key of item.keys) {
-      const entry = /^\s*([A-Za-z0-9_.-]+):\s*(.*)$/.exec(key.text);
+      const entry = mappingLine.exec(key.text);
       if (!entry) {
         fail(file, key.line, `unsupported matrix item line ${JSON.stringify(key.text.trim())}`);
         continue;

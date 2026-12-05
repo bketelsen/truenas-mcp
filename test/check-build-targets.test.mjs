@@ -1,8 +1,14 @@
 // Guard (issue #117): `make ci` cross-builds and the hosted `build` job's
 // strategy.matrix.include must list the same GOOS/GOARCH pairs. Each test
 // builds a minimal fixture, runs scripts/check-build-targets.mjs against it
-// and asserts the exit status and the exact pairs named in the output; the
-// last test runs the checker against this repository.
+// and asserts the exit status and the named output; the second-to-last test
+// runs the checker against this repository and the last asserts the gate is
+// wired into `make verify`.
+//
+// The matrix shape cases come from the owner's review of head e0906722: a
+// matrix axis (`goos: [freebsd]`), an `exclude` list, a second `include` and a
+// nested `matrix:` are shapes the check does not read, so each must fail
+// explicitly instead of passing with the 4 include pairs.
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -26,42 +32,6 @@ const buildLines = [
   "GOOS=windows GOARCH=amd64 $(MAKE) build",
 ];
 
-// fixture writes a Makefile whose `ci` recipe carries the given cross-build
-// lines and a ci.yml whose `build` job carries the given matrix items, then
-// returns the fixture root.
-function fixture({ recipe = buildLines, items = buildLines.map(matrixItem), extraRecipe = [] } = {}) {
-  const root = mkdtempSync(join(tmpdir(), "build-targets-"));
-  temporary.push(root);
-  mkdirSync(join(root, ".github", "workflows"), { recursive: true });
-  writeFileSync(
-    join(root, "Makefile"),
-    ["ci: verify", "\t@echo verify", ...[...recipe, ...extraRecipe].map((line) => `\t${line}`), "", "verify:", "\t@true", ""].join("\n"),
-    "utf8",
-  );
-  writeFileSync(
-    join(root, ".github", "workflows", "ci.yml"),
-    [
-      "name: CI",
-      "jobs:",
-      "  build:",
-      "    name: Build",
-      "    runs-on: ubuntu-latest",
-      "    strategy:",
-      "      matrix:",
-      "        include:",
-      ...items.flatMap((item) =>
-        Object.entries(item).map(([key, value], index) => `${index === 0 ? "          - " : "            "}${key}: ${value}`),
-      ),
-      "    steps:",
-      "      - name: Build binary",
-      "        run: make build",
-      "",
-    ].join("\n"),
-    "utf8",
-  );
-  return root;
-}
-
 function matrixItem(line) {
   const parts = Object.fromEntries(
     line
@@ -70,6 +40,46 @@ function matrixItem(line) {
       .map((token) => token.split("=")),
   );
   return { goos: parts.GOOS, goarch: parts.GOARCH };
+}
+
+const defaultItems = buildLines.map(matrixItem);
+
+// includeLines renders the matrix `include:` list at the ci.yml indents.
+function includeLines(items = defaultItems) {
+  return [
+    "        include:",
+    ...items.flatMap((item) =>
+      Object.entries(item).map(([key, value], index) => `${index === 0 ? "          - " : "            "}${key}: ${value}`),
+    ),
+  ];
+}
+
+// workflowText renders a ci.yml whose `build` job has the given strategy and
+// matrix lines (already indented) around the steps.
+function workflowText({ strategyLines = ["    strategy:"], matrixLines = includeLines(), steps = [] } = {}) {
+  const lines = ["name: CI", "jobs:", "  build:", "    name: Build", "    runs-on: ubuntu-latest", ...strategyLines];
+  if (matrixLines !== null) lines.push("      matrix:", ...matrixLines);
+  lines.push(
+    "    steps:",
+    ...(steps.length > 0 ? steps : ["      - name: Build binary", "        run: make build"]),
+    "",
+  );
+  return lines.join("\n");
+}
+
+// fixture writes a Makefile whose `ci` recipe carries the given cross-build
+// lines and a ci.yml, then returns the fixture root.
+function fixture({ recipe = buildLines, workflow = workflowText() } = {}) {
+  const root = mkdtempSync(join(tmpdir(), "build-targets-"));
+  temporary.push(root);
+  mkdirSync(join(root, ".github", "workflows"), { recursive: true });
+  writeFileSync(
+    join(root, "Makefile"),
+    ["ci: verify", "\t@echo verify", ...recipe.map((line) => `\t${line}`), "", "verify:", "\t@true", ""].join("\n"),
+    "utf8",
+  );
+  writeFileSync(join(root, ".github", "workflows", "ci.yml"), workflow, "utf8");
+  return root;
 }
 
 function run(root) {
@@ -87,24 +97,22 @@ test("the checker accepts the repository's four pairs", () => {
 });
 
 test("the checker compares pairs as sets, so order does not matter", () => {
-  const items = [...buildLines].reverse().map(matrixItem);
-  const result = run(fixture({ items }));
+  const result = run(fixture({ workflow: workflowText({ matrixLines: includeLines([...defaultItems].reverse()) }) }));
   assert.equal(result.status, 0, result.output);
 });
 
 test("a pair removed from the hosted matrix fails with that exact pair named", () => {
-  const items = buildLines.filter((line) => !line.includes("darwin")).map(matrixItem);
-  const result = run(fixture({ items }));
+  const items = defaultItems.filter((item) => item.goos !== "darwin");
+  const result = run(fixture({ workflow: workflowText({ matrixLines: includeLines(items) }) }));
   assert.notEqual(result.status, 0);
   assert.match(result.output, /the build matrix is missing darwin\/arm64/);
-  assert.doesNotMatch(result.output, /missing linux\//);
+  assert.doesNotMatch(result.output, /is missing linux/);
   assert.doesNotMatch(result.output, /is missing windows/);
   assert.match(result.output, /checked 4 local and 3 hosted pair/);
 });
 
 test("a pair removed from the ci recipe fails with that exact pair named", () => {
-  const recipe = buildLines.filter((line) => !line.includes("windows"));
-  const result = run(fixture({ recipe }));
+  const result = run(fixture({ recipe: buildLines.filter((line) => !line.includes("windows")) }));
   assert.notEqual(result.status, 0);
   assert.match(result.output, /the `ci` recipe is missing windows\/amd64/);
   assert.doesNotMatch(result.output, /missing darwin/);
@@ -112,12 +120,101 @@ test("a pair removed from the ci recipe fails with that exact pair named", () =>
 });
 
 test("a different pair on each side reports both directions", () => {
-  const recipe = buildLines.filter((line) => !line.includes("windows"));
-  const items = buildLines.filter((line) => !line.includes("darwin")).map(matrixItem);
-  const result = run(fixture({ recipe, items }));
+  const items = defaultItems.filter((item) => item.goos !== "darwin");
+  const result = run(fixture({ recipe: buildLines.filter((line) => !line.includes("windows")), workflow: workflowText({ matrixLines: includeLines(items) }) }));
   assert.notEqual(result.status, 0);
   assert.match(result.output, /the `ci` recipe is missing windows\/amd64/);
   assert.match(result.output, /the build matrix is missing darwin\/arm64/);
+});
+
+test("a matrix axis fails instead of ignoring the extra hosted pair", () => {
+  const result = run(
+    fixture({
+      workflow: workflowText({
+        matrixLines: ["        goos: [freebsd]", "        goarch: [amd64]", ...includeLines()],
+      }),
+    }),
+  );
+  assert.notEqual(result.status, 0);
+  assert.match(result.output, /unsupported key "goos" in the `build` job's `matrix:`/);
+  assert.match(result.output, /unsupported key "goarch" in the `build` job's `matrix:`/);
+  assert.doesNotMatch(result.output, /4 GOOS\/GOARCH pairs match/);
+});
+
+test("a matrix exclude list fails instead of ignoring the removed pair", () => {
+  const result = run(
+    fixture({
+      workflow: workflowText({
+        matrixLines: ["        exclude:", "          - goos: linux", "            goarch: arm64", ...includeLines()],
+      }),
+    }),
+  );
+  assert.notEqual(result.status, 0);
+  assert.match(result.output, /unsupported key "exclude" in the `build` job's `matrix:`/);
+  assert.doesNotMatch(result.output, /4 GOOS\/GOARCH pairs match/);
+});
+
+test("a second include list fails instead of reading only the first", () => {
+  const result = run(
+    fixture({
+      workflow: workflowText({
+        matrixLines: ["        include:", ...includeLines().slice(1), "        include:", "          - goos: freebsd", "            goarch: amd64"],
+      }),
+    }),
+  );
+  assert.notEqual(result.status, 0);
+  assert.match(result.output, /duplicate `include` in the `build` job's `matrix:`/);
+});
+
+test("a matrix nested in the strategy block fails and is not read as the matrix", () => {
+  const result = run(
+    fixture({
+      workflow: workflowText({
+        strategyLines: [
+          "    strategy:",
+          "      nested:",
+          "        matrix:",
+          "          include:",
+          "            - goos: freebsd",
+          "              goarch: amd64",
+        ],
+        matrixLines: includeLines(),
+      }),
+    }),
+  );
+  assert.notEqual(result.status, 0);
+  assert.match(result.output, /unsupported key "nested" in the `build` job's `strategy:`/);
+  assert.doesNotMatch(result.output, /freebsd\/amd64/);
+});
+
+test("a matrix nested in a step is not read when the job has no strategy", () => {
+  const result = run(
+    fixture({
+      workflow: workflowText({
+        strategyLines: [],
+        matrixLines: null,
+        steps: [
+          "      - name: Build binary",
+          "        matrix:",
+          "          include:",
+          "            - goos: freebsd",
+          "              goarch: amd64",
+          "        run: make build",
+        ],
+      }),
+    }),
+  );
+  assert.notEqual(result.status, 0);
+  assert.match(result.output, /the `build` job has no `strategy:` block/);
+  assert.doesNotMatch(result.output, /4 GOOS\/GOARCH pairs match/);
+});
+
+test("an inline include value fails as an unsupported shape", () => {
+  const result = run(
+    fixture({ workflow: workflowText({ matrixLines: ["        include: [{goos: linux, goarch: amd64}]"] }) }),
+  );
+  assert.notEqual(result.status, 0);
+  assert.match(result.output, /`include` in the `build` job's `matrix:` must be an indented block/);
 });
 
 test("an empty ci recipe fails instead of passing silently", () => {
@@ -133,21 +230,20 @@ test("a ci cross-build line without a pair fails as unsupported", () => {
 });
 
 test("an empty matrix include list fails instead of passing silently", () => {
-  const result = run(fixture({ items: [] }));
+  const result = run(fixture({ workflow: workflowText({ matrixLines: ["        include:"] }) }));
   assert.notEqual(result.status, 0);
   assert.match(result.output, /matrix include list is empty/);
 });
 
 test("a matrix item without goarch fails as incomplete", () => {
-  const items = [{ goos: "linux" }];
-  const result = run(fixture({ items }));
+  const result = run(fixture({ workflow: workflowText({ matrixLines: includeLines([{ goos: "linux" }]) }) }));
   assert.notEqual(result.status, 0);
   assert.match(result.output, /matrix item has no goarch/);
 });
 
 test("a matrix item with an unknown key fails as unsupported", () => {
   const items = [{ goos: "linux", goarch: "amd64", extra: "x" }];
-  const result = run(fixture({ items }));
+  const result = run(fixture({ workflow: workflowText({ matrixLines: includeLines(items) }) }));
   assert.notEqual(result.status, 0);
   assert.match(result.output, /unsupported matrix item key "extra"/);
 });
