@@ -763,7 +763,11 @@ func taskCovers(root string, recursive bool, exclude []string, ds string) (cover
 
 // namingSchemaRegexp turns a strftime naming schema into an anchored regular
 // expression that matches a whole snapshot name. Every literal is quoted, so a
-// dot or a bracket in a schema matches only itself.
+// dot or a bracket in a schema matches only itself. The schema and the snapshot
+// name it is matched against come from the middleware through encoding/json,
+// which replaces malformed UTF-8 in an incoming JSON string with U+FFFD before
+// this matcher sees either; a literal the appliance stored as invalid bytes is
+// therefore matched as that replacement character, not as the original bytes.
 func namingSchemaRegexp(schema string) (*regexp.Regexp, error) {
 	var b strings.Builder
 	b.WriteString("^")
