@@ -295,53 +295,44 @@ test("an even number of trailing backslashes does not continue the line", () => 
   assert.match(result.output, /4 GOOS\/GOARCH pairs match/);
 });
 
-test("a duplicate ci rule fails instead of reading the first recipe", () => {
-  const makefile = [
-    "ci: verify",
-    ...buildLines.map((line) => `\t${line}`),
-    "",
-    "verify:",
-    "\t@true",
-    "",
-    "ci: verify",
-    "\tGOOS=linux GOARCH=amd64 $(MAKE) build",
-    "",
-  ].join("\n");
-  const result = run(fixture({ makefile }));
-  assert.notEqual(result.status, 0);
-  assert.match(result.output, /duplicate `ci` rule \(also at line 1\)/);
-  assert.doesNotMatch(result.output, /4 GOOS\/GOARCH pairs match/);
-});
-
-test("a duplicate ci rule with whitespace before the colon is detected", () => {
-  const makefile = [
-    "ci: verify",
-    ...buildLines.map((line) => `\t${line}`),
-    "",
-    "verify:",
-    "\t@true",
-    "",
-    "ci : verify",
-    "\tGOOS=linux GOARCH=amd64 $(MAKE) build",
-    "",
-  ].join("\n");
-  const result = run(fixture({ makefile }));
-  assert.notEqual(result.status, 0);
-  assert.match(result.output, /duplicate `ci` rule/);
-});
-
-test("a double-colon ci rule fails as unsupported", () => {
-  const makefile = [
-    "ci:: verify",
-    ...buildLines.map((line) => `\t${line}`),
-    "",
-    "verify:",
-    "\t@true",
-    "",
-  ].join("\n");
-  const result = run(fixture({ makefile }));
-  assert.notEqual(result.status, 0);
-  assert.match(result.output, /unsupported `ci::` rule/);
+// GNU Make warns and keeps the last recipe for `ci`, so every header shape it
+// accepts that replaces the earlier rule must fail here: an indented header
+// (`  ci:`) and a multi-target header (`ci extra:`) included. A header it does
+// not read (a multi-target rule alone, `ci::`) fails too, and the leading-space
+// form alone is still read correctly.
+test("a second or unsupported ci rule header fails instead of reading the first recipe", () => {
+  const firstRule = ["ci: verify", ...buildLines.map((line) => `\t${line}`), "", "verify:", "\t@true", ""];
+  const cases = [
+    { name: "exact duplicate", second: "ci: verify", expect: /duplicate `ci` rule "ci" \(also at line 1\)/ },
+    { name: "space before the colon", second: "ci : verify", expect: /duplicate `ci` rule/ },
+    { name: "leading spaces", second: "  ci: verify", expect: /duplicate `ci` rule/ },
+    { name: "multi-target rule", second: "ci extra: verify", expect: /duplicate `ci` rule "ci extra" \(also at line 1\)/ },
+    { name: "double-colon rule", first: "ci:: verify", expect: /unsupported `ci::` rule/ },
+    { name: "multi-target rule alone", first: "ci extra: verify", expect: /unsupported multi-target `ci` rule/ },
+    {
+      name: "leading spaces alone",
+      first: "  ci: verify",
+      expectOk: true,
+    },
+  ];
+  for (const item of cases) {
+    const makefile = [
+      ...(item.first === undefined ? firstRule : [item.first, ...buildLines.map((line) => `\t${line}`), ""]),
+      "verify:",
+      "\t@true",
+      "",
+      ...(item.second === undefined ? [] : [item.second, "\tGOOS=linux GOARCH=amd64 $(MAKE) build", ""]),
+    ].join("\n");
+    const result = run(fixture({ makefile }));
+    if (item.expectOk) {
+      assert.equal(result.status, 0, `${item.name}: ${result.output}`);
+      assert.match(result.output, /4 GOOS\/GOARCH pairs match/, `${item.name}: ${result.output}`);
+      continue;
+    }
+    assert.notEqual(result.status, 0, `${item.name} must fail: ${result.output}`);
+    assert.match(result.output, item.expect, item.name);
+    assert.doesNotMatch(result.output, /4 GOOS\/GOARCH pairs match/, item.name);
+  }
 });
 
 // The parity check only guards anything while `make verify` (the hosted

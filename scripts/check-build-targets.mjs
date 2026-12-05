@@ -55,14 +55,23 @@ function oddTrailingBackslashes(line) {
   return /[\\]*$/.exec(line)[0].length % 2 === 1;
 }
 
-// ciRuleLines returns the line indices of every `ci` rule definition. Make
-// allows horizontal whitespace before the colon (`ci:`, `ci :`), and only a
-// line at column 0 can be a rule: a recipe line starts with a tab, so an
-// echoed `ci :` is never a rule.
-function ciRuleLines(lines) {
+// ciRuleLines returns every rule header that defines the literal target `ci`,
+// as { line, targets, doubleColon } entries. Make accepts a rule header indented
+// with spaces before the colon (`ci:`, `ci :`, `  ci:`) and a multi-target
+// header (`ci extra:`), and a later header replaces the earlier recipe, so all
+// of those shapes are found here. A line starting with a tab is a recipe
+// command, never a rule; a variable assignment and a prerequisite list are
+// excluded by the target/colon/whitespace shape.
+function ciRuleHeads(lines) {
   const found = [];
   for (let i = 0; i < lines.length; i++) {
-    if (/^ci[ \t]*:/.test(lines[i])) found.push(i);
+    const line = lines[i];
+    if (line.startsWith("\t")) continue;
+    const header = /^[ ]*([^\t:#=]+(?:[ \t]+[^\t:#=]+)*?)[ \t]*(::?)(?=[ \t]|$)/.exec(line);
+    if (!header) continue;
+    const targets = header[1].trim().split(/[ \t]+/);
+    if (!targets.includes("ci")) continue;
+    found.push({ line: i + 1, index: i, targets, doubleColon: header[2] === "::" });
   }
   return found;
 }
@@ -116,7 +125,7 @@ function mightBeBuild(text) {
 // localPairs returns the set of GOOS/GOARCH pairs the `ci` recipe builds.
 function localPairs(file, text) {
   const lines = text.split("\n");
-  const rules = ciRuleLines(lines);
+  const rules = ciRuleHeads(lines);
   if (rules.length === 0) {
     fail(file, null, "no `ci:` target: the local cross-build list cannot be read");
     return new Map();
@@ -124,16 +133,25 @@ function localPairs(file, text) {
   if (rules.length > 1) {
     fail(
       file,
-      rules[1] + 1,
-      `duplicate \`ci\` rule (also at line ${rules[0] + 1}): make runs the last recipe, so the local pair list is ambiguous`,
+      rules[1].line,
+      `duplicate \`ci\` rule ${JSON.stringify(rules[1].targets.join(" "))} (also at line ${rules[0].line}): make runs the last recipe, so the local pair list is ambiguous`,
     );
     return new Map();
   }
-  if (/^ci[ \t]*::/.test(lines[rules[0]])) {
-    fail(file, rules[0] + 1, "unsupported `ci::` rule: a double-colon target keeps its own recipe set, so it cannot be compared");
+  const rule = rules[0];
+  if (rule.doubleColon) {
+    fail(file, rule.line, "unsupported `ci::` rule: a double-colon target keeps its own recipe set, so it cannot be compared");
     return new Map();
   }
-  const recipe = makeRecipe(lines, rules[0]);
+  if (rule.targets.length !== 1) {
+    fail(
+      file,
+      rule.line,
+      `unsupported multi-target \`ci\` rule ${JSON.stringify(rule.targets.join(" "))}: the recipe would build for other targets too`,
+    );
+    return new Map();
+  }
+  const recipe = makeRecipe(lines, rule.index);
   const pairs = new Map();
   for (const { line, text: recipeLine } of recipe) {
     if (commentOnly.test(recipeLine.trim()) || recipeLine.trim() === "") continue;
