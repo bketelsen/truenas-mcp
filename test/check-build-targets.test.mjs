@@ -1,9 +1,6 @@
-// Guard (issue #117): `make ci` cross-builds and the hosted build matrix's
-// include list must hold the same GOOS/GOARCH pairs. Each test runs
-// scripts/check-build-targets.mjs on a minimal fixture and asserts the exit
-// status and the named output. Review cases: a matrix axis, `exclude`, a second
-// `include` and a nested `matrix:` are shapes the check cannot read, so each
-// must fail explicitly instead of passing with the 4 include pairs.
+// Guard (issue #117): the `make ci` cross-builds and the hosted matrix include
+// list must hold the same GOOS/GOARCH pairs. Each test runs the checker on a
+// minimal fixture; a shape it cannot read must fail, never pass with 4 pairs.
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -71,7 +68,7 @@ function fixture({ recipe = buildLines, workflow = workflowText(), makefile = nu
   writeFileSync(
     join(root, "Makefile"),
     makefile ??
-      ["ci: verify", "\t@echo verify", ...recipe.map((line) => `\t${line}`), "", "verify:", "\t@true", ""].join("\n"),
+      ["ci: verify", '\t@echo "verify"', ...recipe.map((line) => `\t${line}`), "", "verify:", "\t@true", ""].join("\n"),
     "utf8",
   );
   writeFileSync(join(root, ".github", "workflows", "ci.yml"), workflow, "utf8");
@@ -219,12 +216,6 @@ test("an empty ci recipe fails instead of passing silently", () => {
   assert.match(result.output, /declares no GOOS\/GOARCH build pair/);
 });
 
-test("a ci cross-build line without a pair fails as unsupported", () => {
-  const result = run(fixture({ recipe: ["GOOS=linux $(MAKE) build"] }));
-  assert.notEqual(result.status, 0);
-  assert.match(result.output, /unsupported cross-build line/);
-});
-
 test("an empty matrix include list fails instead of passing silently", () => {
   const result = run(fixture({ workflow: workflowText({ matrixLines: ["        include:"] }) }));
   assert.notEqual(result.status, 0);
@@ -252,9 +243,8 @@ test("a workflow without a build job fails instead of passing silently", () => {
   assert.match(result.output, /no `build` job/);
 });
 
-// Review-round cases: a continued line belongs to the command or comment above,
-// make accepts a space-indented or space-free header, and keeps the last `ci`
-// recipe. Each case names itself in its assertions.
+// Review cases: a continued line belongs to the command above, and make keeps
+// the last `ci` recipe. Each case names itself in its assertions.
 test("the ci recipe and rule shapes make runs are read or rejected exactly", () => {
   const tabbed = (lines) => lines.map((line) => `\t${line}`);
   const recipe = ["ci: verify", ...tabbed(buildLines), "", "verify:", "\t@true", ""];
@@ -293,9 +283,10 @@ test("the ci recipe and rule shapes make runs are read or rejected exactly", () 
       expect: /unsupported recipe continuation/,
     },
     {
-      name: "even trailing backslashes",
-      makefile: ["ci: verify", "\t@echo a\\\\", ...tabbed(buildLines), "", "verify:", "\t@true", ""],
-      expectOk: true,
+      name: "even trailing backslashes are not a continuation",
+      makefile: ["ci: verify", "\t@echo \"a\" \\\\", ...tabbed(buildLines), "", "verify:", "\t@true", ""],
+      expect: /unsupported `ci` recipe command/,
+      notExpect: /unsupported recipe continuation/,
     },
     { name: "duplicate ci:verify", makefile: override("ci:verify"), expect: /duplicate `ci` rule "ci"/ },
     { name: "duplicate ci:;@true", makefile: override("ci:;@true", ["@true"]), expect: /duplicate `ci` rule/ },
@@ -333,13 +324,13 @@ test("the ci recipe and rule shapes make runs are read or rejected exactly", () 
     }
     assert.notEqual(result.status, 0, `${item.name} must fail: ${result.output}`);
     assert.match(result.output, item.expect, item.name);
+    if (item.notExpect) assert.doesNotMatch(result.output, item.notExpect, item.name);
     assert.doesNotMatch(result.output, /4 GOOS\/GOARCH pairs match/, item.name);
   }
 });
 
-// Final review cases: a Make conditional, a recursive make call or an extra
-// ci prerequisite can add a pair the hosted matrix does not list, so each must
-// fail rather than pass with the 4 direct pairs.
+// Final review cases: a conditional, a make helper or an extra ci prerequisite
+// can add a pair the hosted matrix does not list.
 test("a conditional or an indirect build in the ci recipe fails", () => {
   const tabbed = (lines) => lines.map((line) => `\t${line}`);
   const makefile = (body, header = "ci: verify") => [header, ...body, "", "verify:", "\t@true", ""].join("\n");
@@ -352,11 +343,24 @@ test("a conditional or an indirect build in the ci recipe fails", () => {
     assert.match(result.output, /unsupported Make conditional inside the `ci` recipe/, conditional);
     assert.doesNotMatch(result.output, /4 GOOS\/GOARCH pairs match/, conditional);
   }
+  for (const command of [
+    "make cross-build-freebsd",
+    "@make --no-print-directory cross-build-freebsd",
+    "make -C . cross-build-freebsd",
+    '@echo "==> helper"; make cross-build-freebsd',
+    "GOOS=linux $(MAKE) build",
+    "true",
+  ]) {
+    const result = run(fixture({ makefile: makefile(["\t" + command, ...tabbed(buildLines)]) + helper }));
+    assert.notEqual(result.status, 0, `command ${JSON.stringify(command)} must fail: ${result.output}`);
+    assert.match(result.output, /unsupported `ci` recipe command/, command);
+    assert.doesNotMatch(result.output, /4 GOOS\/GOARCH pairs match/, command);
+  }
   const cases = [
     {
       name: "recursive helper command",
       makefile: makefile(["\t$(MAKE) cross-build-freebsd", ...tabbed(buildLines)]) + helper,
-      expect: /unsupported cross-build line "\$\(MAKE\) cross-build-freebsd"/,
+      expect: /unsupported `ci` recipe command \"\$\(MAKE\) cross-build-freebsd\"/,
     },
     {
       name: "helper prerequisite",
@@ -368,6 +372,7 @@ test("a conditional or an indirect build in the ci recipe fails", () => {
     const result = run(fixture({ makefile: item.makefile }));
     assert.notEqual(result.status, 0, `${item.name} must fail: ${result.output}`);
     assert.match(result.output, item.expect, item.name);
+    if (item.notExpect) assert.doesNotMatch(result.output, item.notExpect, item.name);
     assert.doesNotMatch(result.output, /4 GOOS\/GOARCH pairs match/, item.name);
   }
 });

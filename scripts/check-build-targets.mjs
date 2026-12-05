@@ -1,14 +1,8 @@
 #!/usr/bin/env node
-// Build-target parity gate (issue #117): the GOOS/GOARCH pairs that the local
-// `make ci` recipe cross-builds must equal the pairs in the hosted `build`
-// job's `strategy.matrix.include`. The two lists are compared as sets, so
-// order does not matter, and 1 pair missing on either side fails the gate and
-// is named. The scan fails closed: an unreadable recipe line, a matrix sibling
-// that could add targets, or an empty list is reported, never skipped.
-//
-// Only the `ci` recipe and the `build` job are parsed, so a pair declared
-// elsewhere is not a second source of truth. The YAML side reads direct
-// children only, so a `matrix:` nested in a step is never the job's own.
+// Build-target parity gate (issue #117): the GOOS/GOARCH pairs of the local
+// `make ci` recipe must equal the hosted `build` job's matrix include list, as
+// sets. Only those two places are parsed, and every unreadable shape is
+// reported instead of skipped. The YAML side reads direct children only.
 import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -90,10 +84,13 @@ function crossBuildPair(text) {
   return null;
 }
 
-function mightBeBuild(text) {
-  const trimmed = text.trim().replace(/^@/, "");
-  return /\$[({]MAKE[)}]/.test(trimmed) || /\bGOOS=|\bGOARCH=/.test(trimmed);
-}
+// The ci recipe's supported non-build commands; anything else, including a
+// helper target or a command after `;`, is rejected.
+const CI_COMMANDS = [
+  /^@echo "(?:[^"\\]|\\.)*"$/,
+  /^\$\(GO\) test -race -count=1 \.\/\.\.\.$/,
+  /^@if \[ -n "\$\(BASE\)" \]; then node scripts\/check-corrections\.mjs --base "\$\(BASE\)"; fi$/,
+];
 
 // localPairs returns the set of GOOS/GOARCH pairs the `ci` recipe builds.
 function localPairs(file, text) {
@@ -170,17 +167,18 @@ function localPairs(file, text) {
       failContinuation(file, line);
       continue;
     }
-    if (commentOnly.test(recipeLine.trim()) || recipeLine.trim() === "") continue;
-    const pair = crossBuildPair(recipeLine);
+    const command = recipeLine.trim();
+    if (command === "" || command.startsWith("#")) continue;
+    const pair = crossBuildPair(command);
     if (pair !== null) {
       pairs.set(pair, line);
       continue;
     }
-    if (mightBeBuild(recipeLine)) {
+    if (!CI_COMMANDS.some((pattern) => pattern.test(command))) {
       fail(
         file,
         line,
-        `unsupported cross-build line ${JSON.stringify(recipeLine.trim())}: expected \`GOOS=<os> GOARCH=<arch> $(MAKE) build\`; a recursive make call or another target could add a pair`,
+        `unsupported \`ci\` recipe command ${JSON.stringify(command)}: only the progress echo lines, the race test, the BASE corrections check and direct GOOS/GOARCH build lines are read`,
       );
     }
   }
@@ -219,12 +217,9 @@ function blockRange(types, index, limit, parentIndent) {
   return limit;
 }
 
-// directChildren returns the direct children of the block under the key line
-// at `index` as { end, indent, entries }, plus a problem for every line that is
-// not a direct child mapping key. An entry is { key, line, index, raw } in file
-// order. A line deeper than the block's key indent belongs to the entry above
-// it; a line between the parent's indent and that key indent is reported. A
-// nested `matrix:` therefore can never stand in for the job's own key.
+// directChildren returns the direct children of the block under the key line at
+// `index` as { end, indent, entries }, plus a problem for every other line. A
+// nested `matrix:` can never stand in for the job's own key.
 function directChildren(types, index, limit, parentIndent) {
   const end = blockRange(types, index, limit, parentIndent);
   const entries = [];
