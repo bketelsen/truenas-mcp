@@ -493,6 +493,57 @@ func TestProtectionReport_UTF8NamingSchema(t *testing.T) {
 	}
 }
 
+// TestProtectionReport_UTF8ReplicaNamingSchema checks a replication's non-ASCII
+// schema literal through a replica, once in naming_schema and once in
+// also_include_naming_schema. Each case neutralizes the other naming field and
+// carries no periodic snapshot-task schema, so only the field under test can
+// classify the match. The target's replica attribution and its newest snapshot
+// must both survive the newer unrelated snapshot next to it.
+func TestProtectionReport_UTF8ReplicaNamingSchema(t *testing.T) {
+	fixProtectionNow(t, protectionTestNow)
+	tenHoursAgo := protectionTestNow.Add(-10 * time.Hour)
+	const schema = "nächtlich-%Y"
+
+	cases := []struct {
+		name         string
+		namingSchema string
+		alsoInclude  []any
+	}{
+		{"naming_schema", schema, []any{}},
+		{"also_include_naming_schema", "", []any{schema}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// A fresh enabled local replica, fed by no periodic snapshot task.
+			replication := protectionReplicationFixture(7, "copy", []string{"tank/data"}, "tank/copy", true, nil, 0, "FINISHED")
+			replication["naming_schema"] = tc.namingSchema
+			replication["also_include_naming_schema"] = tc.alsoInclude
+			replication["periodic_snapshot_tasks"] = []any{}
+
+			fixture := protectionFixture{
+				datasets:     []map[string]any{protectionDatasetRowFixture("tank/copy", "FILESYSTEM", 1024)},
+				replications: []map[string]any{replication},
+				snapshots: []map[string]any{
+					protectionSnapshotRow("tank/copy", "nächtlich-2026", tenHoursAgo),
+					// Strictly newer, but no schema names it: it must not be chosen.
+					protectionSnapshotRow("tank/copy", "täglich-2026", protectionTestNow.Add(-time.Hour)),
+				},
+			}
+
+			row := protectionOnlyRow(t, fixture)
+			if want := []int{7}; !reflect.DeepEqual(row.ReplicaOf, want) {
+				t.Errorf("replica_of = %v, want %v", row.ReplicaOf, want)
+			}
+			if want := "nächtlich-2026"; row.NewestSnapshot != want {
+				t.Errorf("newest_snapshot = %q, want the UTF-8 schema snapshot %q", row.NewestSnapshot, want)
+			}
+			if row.NewestAgeHours == nil || *row.NewestAgeHours != 10 {
+				t.Errorf("newest_age_hours = %v, want 10", row.NewestAgeHours)
+			}
+		})
+	}
+}
+
 func TestProtectionDatasetsFromRows(t *testing.T) {
 	flat := []map[string]any{
 		{"name": "tank", "type": "FILESYSTEM", "usedbydataset": map[string]any{"parsed": 0.0, "rawvalue": "0"}},
