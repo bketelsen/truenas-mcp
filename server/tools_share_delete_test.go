@@ -143,6 +143,15 @@ type shareDeleteWireFrame struct {
 	ID     string
 }
 
+// shareDeleteWireSkip is one skip decision of the reply-matching reader: the
+// identity of the skipped incoming frame and, recorded independently of it,
+// the identity of the pending outgoing request whose reply the reader was
+// waiting for when the frame arrived.
+type shareDeleteWireSkip struct {
+	Skipped shareDeleteWireFrame
+	Pending shareDeleteWireFrame
+}
+
 type shareDeleteWire struct {
 	request   func(string, any)
 	session   *mcp.ServerSession
@@ -150,20 +159,20 @@ type shareDeleteWire struct {
 	server    net.Conn
 	writer    *shareDeleteWireWriter
 	skipMu    sync.Mutex
-	skipped   []shareDeleteWireFrame
+	skipped   []shareDeleteWireSkip
 	closeOnce sync.Once
 }
 
-func (w *shareDeleteWire) noteSkipped(frame shareDeleteWireFrame) {
+func (w *shareDeleteWire) noteSkipped(skip shareDeleteWireSkip) {
 	w.skipMu.Lock()
-	w.skipped = append(w.skipped, frame)
+	w.skipped = append(w.skipped, skip)
 	w.skipMu.Unlock()
 }
 
-func (w *shareDeleteWire) skippedFrames() []shareDeleteWireFrame {
+func (w *shareDeleteWire) skippedFrames() []shareDeleteWireSkip {
 	w.skipMu.Lock()
 	defer w.skipMu.Unlock()
-	return append([]shareDeleteWireFrame(nil), w.skipped...)
+	return append([]shareDeleteWireSkip(nil), w.skipped...)
 }
 
 func (w *shareDeleteWire) close() {
@@ -285,11 +294,15 @@ func openShareDeleteWireFixtureWith(t *testing.T, caller *recordingCaller, injec
 			return
 		}
 		var sent struct {
-			ID json.RawMessage
+			ID     json.RawMessage
+			Method string
 		}
 		if err := json.Unmarshal([]byte(message), &sent); err != nil {
 			t.Fatalf("parse request %s: %v", message, err)
 		}
+		// The identity of the request this reader is waiting on, recorded with
+		// every skip so a skip is attributed to the checkpoint that made it.
+		pending := shareDeleteWireFrame{Method: sent.Method, ID: string(sent.ID)}
 		for {
 			var raw json.RawMessage
 			if err := dec.Decode(&raw); err != nil {
@@ -307,7 +320,10 @@ func openShareDeleteWireFixtureWith(t *testing.T, caller *recordingCaller, injec
 			// the request, so an interleaved notification cannot be consumed as
 			// the reply.
 			if frame.Method != "" || !bytes.Equal(frame.ID, sent.ID) {
-				wire.noteSkipped(shareDeleteWireFrame{Method: frame.Method, ID: string(frame.ID)})
+				wire.noteSkipped(shareDeleteWireSkip{
+					Skipped: shareDeleteWireFrame{Method: frame.Method, ID: string(frame.ID)},
+					Pending: pending,
+				})
 				continue
 			}
 			if err := json.Unmarshal(raw, reply); err != nil {
@@ -422,7 +438,14 @@ func TestShareDelete_WireInitializeNotificationSkipped(t *testing.T) {
 		t.Fatalf("injected frames = %q, want exactly the list-changed notification", injected)
 	}
 	skipped := wire.skippedFrames()
-	want := []shareDeleteWireFrame{{Method: "notifications/tools/list_changed"}}
+	// The comparison is exact and ordered: any unexpected SDK notification on
+	// the wire is skipped by the reply matcher and lands here as an extra skip
+	// record, so a regression that makes the SDK emit another frame fails this
+	// check instead of passing silently.
+	want := []shareDeleteWireSkip{{
+		Skipped: shareDeleteWireFrame{Method: "notifications/tools/list_changed"},
+		Pending: shareDeleteWireFrame{Method: "initialize", ID: "1"},
+	}}
 	if !reflect.DeepEqual(skipped, want) {
 		t.Fatalf("skipped frames = %+v, want the injected notification at initialize: %+v", skipped, want)
 	}
@@ -468,11 +491,11 @@ func TestShareDelete_WireCallReplyMatchedAfterInjectedFrames(t *testing.T) {
 	// request by method, and the notification by method before the real reply
 	// is accepted.
 	skipped := wire.skippedFrames()
-	wantSkipped := []shareDeleteWireFrame{
-		{Method: "notifications/tools/list_changed"},
-		{ID: "99"},
-		{Method: "ping", ID: "2"},
-		{Method: "notifications/tools/list_changed"},
+	wantSkipped := []shareDeleteWireSkip{
+		{Skipped: shareDeleteWireFrame{Method: "notifications/tools/list_changed"}, Pending: shareDeleteWireFrame{Method: "initialize", ID: "1"}},
+		{Skipped: shareDeleteWireFrame{ID: "99"}, Pending: shareDeleteWireFrame{Method: "tools/call", ID: "2"}},
+		{Skipped: shareDeleteWireFrame{Method: "ping", ID: "2"}, Pending: shareDeleteWireFrame{Method: "tools/call", ID: "2"}},
+		{Skipped: shareDeleteWireFrame{Method: "notifications/tools/list_changed"}, Pending: shareDeleteWireFrame{Method: "tools/call", ID: "2"}},
 	}
 	if !reflect.DeepEqual(skipped, wantSkipped) {
 		t.Fatalf("skipped frames = %+v, want %+v", skipped, wantSkipped)
