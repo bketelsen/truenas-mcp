@@ -67,15 +67,16 @@ function workflowText({ strategyLines = ["    strategy:"], matrixLines = include
   return lines.join("\n");
 }
 
-// fixture writes a Makefile whose `ci` recipe carries the given cross-build
-// lines and a ci.yml, then returns the fixture root.
-function fixture({ recipe = buildLines, workflow = workflowText() } = {}) {
+// fixture writes a Makefile (or the given makefile text) whose `ci` recipe
+// carries the given cross-build lines, plus a ci.yml, then returns the root.
+function fixture({ recipe = buildLines, workflow = workflowText(), makefile = null } = {}) {
   const root = mkdtempSync(join(tmpdir(), "build-targets-"));
   temporary.push(root);
   mkdirSync(join(root, ".github", "workflows"), { recursive: true });
   writeFileSync(
     join(root, "Makefile"),
-    ["ci: verify", "\t@echo verify", ...recipe.map((line) => `\t${line}`), "", "verify:", "\t@true", ""].join("\n"),
+    makefile ??
+      ["ci: verify", "\t@echo verify", ...recipe.map((line) => `\t${line}`), "", "verify:", "\t@true", ""].join("\n"),
     "utf8",
   );
   writeFileSync(join(root, ".github", "workflows", "ci.yml"), workflow, "utf8");
@@ -254,6 +255,93 @@ test("a workflow without a build job fails instead of passing silently", () => {
   const result = run(root);
   assert.notEqual(result.status, 0);
   assert.match(result.output, /no `build` job/);
+});
+
+// The recipe-shape cases come from the blind review round 1 of head 13d9b5e:
+// make runs a tab-indented line continued by a trailing backslash as part of
+// the command above, and it runs the last of 2 `ci` rules, so counting either
+// physical line as a build pair passes while the hosted pairs are not built.
+test("a build line continued from an echo is not counted", () => {
+  const makefile = [
+    "ci: verify",
+    "\t@echo verify",
+    '\t@echo "skipping cross-builds" \\',
+    "\tGOOS=linux GOARCH=amd64 $(MAKE) build",
+    ...buildLines.slice(1).map((line) => `\t${line}`),
+    "",
+    "verify:",
+    "\t@true",
+    "",
+  ].join("\n");
+  const result = run(fixture({ makefile }));
+  assert.notEqual(result.status, 0);
+  assert.match(result.output, /unsupported cross-build line/);
+  assert.doesNotMatch(result.output, /4 GOOS\/GOARCH pairs match/);
+});
+
+test("an even number of trailing backslashes does not continue the line", () => {
+  const makefile = [
+    "ci: verify",
+    "\t@echo verify",
+    "\t@echo a\\\\",
+    ...buildLines.map((line) => `\t${line}`),
+    "",
+    "verify:",
+    "\t@true",
+    "",
+  ].join("\n");
+  const result = run(fixture({ makefile }));
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.output, /4 GOOS\/GOARCH pairs match/);
+});
+
+test("a duplicate ci rule fails instead of reading the first recipe", () => {
+  const makefile = [
+    "ci: verify",
+    ...buildLines.map((line) => `\t${line}`),
+    "",
+    "verify:",
+    "\t@true",
+    "",
+    "ci: verify",
+    "\tGOOS=linux GOARCH=amd64 $(MAKE) build",
+    "",
+  ].join("\n");
+  const result = run(fixture({ makefile }));
+  assert.notEqual(result.status, 0);
+  assert.match(result.output, /duplicate `ci` rule \(also at line 1\)/);
+  assert.doesNotMatch(result.output, /4 GOOS\/GOARCH pairs match/);
+});
+
+test("a duplicate ci rule with whitespace before the colon is detected", () => {
+  const makefile = [
+    "ci: verify",
+    ...buildLines.map((line) => `\t${line}`),
+    "",
+    "verify:",
+    "\t@true",
+    "",
+    "ci : verify",
+    "\tGOOS=linux GOARCH=amd64 $(MAKE) build",
+    "",
+  ].join("\n");
+  const result = run(fixture({ makefile }));
+  assert.notEqual(result.status, 0);
+  assert.match(result.output, /duplicate `ci` rule/);
+});
+
+test("a double-colon ci rule fails as unsupported", () => {
+  const makefile = [
+    "ci:: verify",
+    ...buildLines.map((line) => `\t${line}`),
+    "",
+    "verify:",
+    "\t@true",
+    "",
+  ].join("\n");
+  const result = run(fixture({ makefile }));
+  assert.notEqual(result.status, 0);
+  assert.match(result.output, /unsupported `ci::` rule/);
 });
 
 // The parity check only guards anything while `make verify` (the hosted
