@@ -79,6 +79,7 @@ func TestNamingSchemaRegexp(t *testing.T) {
 		{"percent escape is literal", "100%%-%Y", "100x-2026", false},
 		{"utf8 literal matches", "nächtlich-%Y", "nächtlich-2026", true},
 		{"utf8 literal stays anchored", "nächtlich-%Y", "nächtlich-2026x", false},
+		{"utf8 literal is not a wildcard for an ascii rune", "nächtlich-%Y", "nachtlich-2026", false},
 		{"utf8 literal is not decomposed to bytes", "nächtlich-%Y", "nÃ¤chtlich-2026", false},
 		{"regexp-significant dot next to multibyte text", "nächtlich.%Y", "nächtlich.2026", true},
 		{"dot next to multibyte text is literal", "nächtlich.%Y", "nächtlichx2026", false},
@@ -465,11 +466,22 @@ func TestProtectionReport_RepeatedEmptyNamingSchemas(t *testing.T) {
 	}
 }
 
+// ageHoursString renders an optional age for failure messages so they print
+// the numeric age (or nil) instead of the pointer address.
+func ageHoursString(v *float64) string {
+	if v == nil {
+		return "nil"
+	}
+	return strconv.FormatFloat(*v, 'f', -1, 64)
+}
+
 // TestProtectionReport_UTF8NamingSchema checks that a naming schema with a
 // non-ASCII literal keeps that literal intact, so the periodic snapshot it
 // names is the one classified as newest even when a newer unrelated snapshot
 // exists. Walking the schema byte by byte used to corrupt the literal into
-// mojibake, which matched no snapshot and left newest_snapshot empty.
+// mojibake, which matched no snapshot and left newest_snapshot empty. The decoy
+// differs from the schema match by a single rune (a vs ä): a per-rune match
+// that treats ä as a wildcard would choose the newer decoy instead.
 func TestProtectionReport_UTF8NamingSchema(t *testing.T) {
 	fixProtectionNow(t, protectionTestNow)
 	tenHoursAgo := protectionTestNow.Add(-10 * time.Hour)
@@ -482,8 +494,9 @@ func TestProtectionReport_UTF8NamingSchema(t *testing.T) {
 		tasks:    []map[string]any{task},
 		snapshots: []map[string]any{
 			protectionSnapshotRow("tank/data", "nächtlich-2026", tenHoursAgo),
-			// Newer, but no schema names it: it must not be chosen.
-			protectionSnapshotRow("tank/data", "täglich-2026", protectionTestNow.Add(-time.Hour)),
+			// Strictly newer, and differs from the schema match by a single
+			// rune (a vs ä): a per-rune match must still not choose it.
+			protectionSnapshotRow("tank/data", "nachtlich-2026", protectionTestNow.Add(-time.Hour)),
 		},
 	}
 
@@ -492,7 +505,7 @@ func TestProtectionReport_UTF8NamingSchema(t *testing.T) {
 		t.Errorf("newest_snapshot = %q, want the UTF-8 schema snapshot %q", row.NewestSnapshot, want)
 	}
 	if row.NewestAgeHours == nil || *row.NewestAgeHours != 10 {
-		t.Errorf("newest_age_hours = %v, want 10", row.NewestAgeHours)
+		t.Errorf("newest_age_hours = %s, want 10", ageHoursString(row.NewestAgeHours))
 	}
 }
 
@@ -542,7 +555,7 @@ func TestProtectionReport_UTF8ReplicaNamingSchema(t *testing.T) {
 				t.Errorf("newest_snapshot = %q, want the UTF-8 schema snapshot %q", row.NewestSnapshot, want)
 			}
 			if row.NewestAgeHours == nil || *row.NewestAgeHours != 10 {
-				t.Errorf("newest_age_hours = %v, want 10", row.NewestAgeHours)
+				t.Errorf("newest_age_hours = %s, want 10", ageHoursString(row.NewestAgeHours))
 			}
 		})
 	}
