@@ -440,13 +440,10 @@ func TestShareDelete_WireInitializeNotificationSkipped(t *testing.T) {
 	skipped := wire.skippedFrames()
 	// The comparison is exact and ordered: the expected list is the only set
 	// of skip records the reader may have produced while reading before the
-	// initialize reply (request id 1). Any extra frame the reader had to
-	// skip before that reply — an unexpected SDK notification or server
-	// request on the wire — appears as an extra record and fails this check,
-	// so a regression that makes the SDK emit another frame cannot pass
-	// silently. Frames skipped while waiting for the tool-call reply
-	// (request id 2) are checked by
-	// TestShareDelete_WireCallReplyMatchedAfterInjectedFrames.
+	// initialize reply (request id 1). Frames skipped while waiting for the
+	// tool-call reply (request id 2) are checked by
+	// TestShareDelete_WireCallReplyMatchedAfterInjectedFrames, whose expected
+	// list also includes the initialize record.
 	want := []shareDeleteWireSkip{{
 		Skipped: shareDeleteWireFrame{Method: "notifications/tools/list_changed"},
 		Pending: shareDeleteWireFrame{Method: "initialize", ID: "1"},
