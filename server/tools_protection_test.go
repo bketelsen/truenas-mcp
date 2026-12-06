@@ -525,8 +525,9 @@ func TestProtectionReport_UTF8ReplicaNamingSchema(t *testing.T) {
 				replications: []map[string]any{replication},
 				snapshots: []map[string]any{
 					protectionSnapshotRow("tank/copy", "nächtlich-2026", tenHoursAgo),
-					// Strictly newer, but no schema names it: it must not be chosen.
-					protectionSnapshotRow("tank/copy", "täglich-2026", protectionTestNow.Add(-time.Hour)),
+					// Strictly newer, and differs from the schema match by a single
+					// rune (a vs ä): a per-rune match must still not choose it.
+					protectionSnapshotRow("tank/copy", "nachtlich-2026", protectionTestNow.Add(-time.Hour)),
 				},
 			}
 
