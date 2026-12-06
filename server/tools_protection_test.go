@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"regexp/syntax"
 	"slices"
 	"sort"
 	"strconv"
@@ -2426,4 +2427,128 @@ func TestLoadProtectionInputsErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+// protectionOversizedRepeats is the number of %Y directives that makes a
+// naming schema too large for Go's regexp: every %Y adds a four-digit repeat
+// to the pattern, and at this fixed count the compiled program passes the
+// parser's size limit, so namingSchemaRegexp returns an error. The count sits
+// above the observed threshold of about 838,000 repeats.
+const protectionOversizedRepeats = 900_000
+
+// protectionOversizedSchema is a nonempty naming schema that cannot compile.
+// The report echoes a snapshot task's schema but not a replication's, so the
+// fixtures below put it on replications to stay under the report size limit.
+func protectionOversizedSchema() string {
+	return strings.Repeat("%Y", protectionOversizedRepeats)
+}
+
+// protectionReplicaWithSchema is a LOCAL PUSH replication onto tank/data whose
+// naming schema is the given one. It names no periodic task, so it covers the
+// replica without setting a freshness threshold.
+func protectionReplicaWithSchema(id int, schema string) map[string]any {
+	row := protectionReplicationFixture(id, "replica-"+strconv.Itoa(id),
+		[]string{"tank/vms"}, "tank/data", true, nil, 0, "FINISHED")
+	row["naming_schema"] = schema
+	return row
+}
+
+// TestProtectionReport_SchemaCompileErrors checks the report when a naming
+// schema fails to compile. A schema that fails is skipped: it must not abort
+// the matcher build and must not leave a nil matcher behind, and when every
+// supplied nonempty schema fails, the default auto- naming still names the
+// periodic snapshots.
+func TestProtectionReport_SchemaCompileErrors(t *testing.T) {
+	fixProtectionNow(t, protectionTestNow)
+
+	// Direct fixture check: the schema is nonempty and namingSchemaRegexp
+	// really fails on it, so the cases below test what they claim. The regexp
+	// error quotes the whole pattern, so the failure is checked by code and
+	// never printed.
+	oversized := protectionOversizedSchema()
+	if oversized == "" {
+		t.Fatal("the oversized naming schema is empty")
+	}
+	if _, err := namingSchemaRegexp(oversized); err == nil {
+		t.Fatal("namingSchemaRegexp compiled the oversized schema; the cases below prove nothing")
+	} else {
+		var syntaxErr *syntax.Error
+		if !errors.As(err, &syntaxErr) || syntaxErr.Code != syntax.ErrLarge {
+			t.Fatalf("namingSchemaRegexp failed with an unexpected error: %T", err)
+		}
+	}
+
+	threeHours, thirtyMinutes := 3*time.Hour, 30*time.Minute
+	fiveHours, fiveMinutes := 5*time.Hour, 5*time.Minute
+
+	t.Run("invalid schema first, valid schema still matches", func(t *testing.T) {
+		// The invalid schema is the first one the matcher build sees: a
+		// regression that aborts on the first compile error would lose the
+		// valid matcher too and report no snapshot at all.
+		fixture := protectionFixture{
+			datasets: []map[string]any{protectionDatasetRowFixture("tank/data", "FILESYSTEM", 1024)},
+			replications: []map[string]any{
+				protectionReplicaWithSchema(1, oversized),
+				protectionReplicaWithSchema(2, protectionAutoSchema),
+			},
+			snapshots: []map[string]any{
+				protectionSnapshotRow("tank/data", protectionAutoName(protectionTestNow.Add(-threeHours)),
+					protectionTestNow.Add(-threeHours)),
+				// A strictly newer snapshot that no schema names.
+				protectionSnapshotRow("tank/data", "manual-2026-11-20_11-50", protectionTestNow.Add(-thirtyMinutes)),
+			},
+		}
+
+		row := protectionOnlyRow(t, fixture)
+		want := protectionAutoName(protectionTestNow.Add(-threeHours))
+		if row.NewestSnapshot != want {
+			t.Errorf("newest_snapshot = %q, want %q", row.NewestSnapshot, want)
+		}
+		if row.NewestAgeHours == nil || *row.NewestAgeHours != 3 {
+			t.Errorf("newest_age_hours = %v, want 3", row.NewestAgeHours)
+		}
+		if len(row.ReplicaOf) != 2 {
+			t.Errorf("replica_of = %v, want the two replications", row.ReplicaOf)
+		}
+		if len(row.Flags) != 0 {
+			t.Errorf("flags = %v, want none", row.Flags)
+		}
+	})
+
+	t.Run("all schemas fail, the default naming applies", func(t *testing.T) {
+		// Every supplied nonempty schema fails to compile, so the default
+		// auto- naming applies: the auto- snapshot is the newest periodic one
+		// even though a strictly newer snapshot matches no schema. Both
+		// replications carry the same oversized schema: the matcher build
+		// compiles each distinct schema once, so the call stays inside the
+		// mocked client's timeout even under the race detector.
+		fixture := protectionFixture{
+			datasets: []map[string]any{protectionDatasetRowFixture("tank/data", "FILESYSTEM", 1024)},
+			replications: []map[string]any{
+				protectionReplicaWithSchema(1, oversized),
+				protectionReplicaWithSchema(2, oversized),
+			},
+			snapshots: []map[string]any{
+				protectionSnapshotRow("tank/data", protectionAutoName(protectionTestNow.Add(-fiveHours)),
+					protectionTestNow.Add(-fiveHours)),
+				// Strictly newer, and it matches no schema, not even the default.
+				protectionSnapshotRow("tank/data", "manual-2026-11-20_11-55", protectionTestNow.Add(-fiveMinutes)),
+			},
+		}
+
+		row := protectionOnlyRow(t, fixture)
+		want := protectionAutoName(protectionTestNow.Add(-fiveHours))
+		if row.NewestSnapshot != want {
+			t.Errorf("newest_snapshot = %q, want %q", row.NewestSnapshot, want)
+		}
+		if row.NewestAgeHours == nil || *row.NewestAgeHours != 5 {
+			t.Errorf("newest_age_hours = %v, want 5", row.NewestAgeHours)
+		}
+		if len(row.ReplicaOf) != 2 {
+			t.Errorf("replica_of = %v, want the two replications", row.ReplicaOf)
+		}
+		if len(row.Flags) != 0 {
+			t.Errorf("flags = %v, want none", row.Flags)
+		}
+	})
 }
