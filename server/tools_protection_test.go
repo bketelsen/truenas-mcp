@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // protectionAutoSchema is the naming schema every fixture task uses.
@@ -2453,6 +2455,28 @@ func protectionReplicaWithSchema(id int, schema string) map[string]any {
 	return row
 }
 
+// protectionOnlyRowLocal runs the report logic on one fixture without the MCP
+// transport and returns its only row: the same build and render the tool
+// handler runs, so its error handling and report output are unchanged, but the
+// oversized schema's compile is not bounded by the mocked client's 5-second
+// call deadline.
+func protectionOnlyRowLocal(t *testing.T, fixture protectionFixture) protectionDatasetJSON {
+	t.Helper()
+	report, err := buildProtectionReport(fixture.mock(t), &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{}})
+	if err != nil {
+		t.Fatalf("buildProtectionReport: %v", err)
+	}
+	text, err := renderProtectionReport(report)
+	if err != nil {
+		t.Fatalf("renderProtectionReport: %v", err)
+	}
+	got := decodeProtectionReport(t, text)
+	if len(got.Datasets) != 1 {
+		t.Fatalf("%d rows, want 1: %+v", len(got.Datasets), got.Datasets)
+	}
+	return got.Datasets[0]
+}
+
 // TestProtectionReport_SchemaCompileErrors checks the report when a naming
 // schema fails to compile. A schema that fails is skipped: it must not abort
 // the matcher build and must not leave a nil matcher behind, and when every
@@ -2478,6 +2502,13 @@ func TestProtectionReport_SchemaCompileErrors(t *testing.T) {
 		}
 	}
 
+	// The valid schema differs from the default auto- naming, and the decoy
+	// matches only the default: a regression that drops the valid matcher
+	// after a compile error and selects the fallback picks the decoy and
+	// fails the mixed case on the expected name.
+	const replicaSchema = "replica-%Y-%m-%d_%H-%M"
+	replicaName := func(at time.Time) string { return "replica-" + at.Format("2006-01-02_15-04") }
+
 	threeHours, thirtyMinutes := 3*time.Hour, 30*time.Minute
 	fiveHours, fiveMinutes := 5*time.Hour, 5*time.Minute
 
@@ -2489,18 +2520,19 @@ func TestProtectionReport_SchemaCompileErrors(t *testing.T) {
 			datasets: []map[string]any{protectionDatasetRowFixture("tank/data", "FILESYSTEM", 1024)},
 			replications: []map[string]any{
 				protectionReplicaWithSchema(1, oversized),
-				protectionReplicaWithSchema(2, protectionAutoSchema),
+				protectionReplicaWithSchema(2, replicaSchema),
 			},
 			snapshots: []map[string]any{
-				protectionSnapshotRow("tank/data", protectionAutoName(protectionTestNow.Add(-threeHours)),
+				protectionSnapshotRow("tank/data", replicaName(protectionTestNow.Add(-threeHours)),
 					protectionTestNow.Add(-threeHours)),
-				// A strictly newer snapshot that no schema names.
-				protectionSnapshotRow("tank/data", "manual-2026-11-20_11-50", protectionTestNow.Add(-thirtyMinutes)),
+				// Strictly newer, and it matches only the default auto- naming.
+				protectionSnapshotRow("tank/data", protectionAutoName(protectionTestNow.Add(-thirtyMinutes)),
+					protectionTestNow.Add(-thirtyMinutes)),
 			},
 		}
 
-		row := protectionOnlyRow(t, fixture)
-		want := protectionAutoName(protectionTestNow.Add(-threeHours))
+		row := protectionOnlyRowLocal(t, fixture)
+		want := replicaName(protectionTestNow.Add(-threeHours))
 		if row.NewestSnapshot != want {
 			t.Errorf("newest_snapshot = %q, want %q", row.NewestSnapshot, want)
 		}
@@ -2518,15 +2550,12 @@ func TestProtectionReport_SchemaCompileErrors(t *testing.T) {
 	t.Run("all schemas fail, the default naming applies", func(t *testing.T) {
 		// Every supplied nonempty schema fails to compile, so the default
 		// auto- naming applies: the auto- snapshot is the newest periodic one
-		// even though a strictly newer snapshot matches no schema. Both
-		// replications carry the same oversized schema: the matcher build
-		// compiles each distinct schema once, so the call stays inside the
-		// mocked client's timeout even under the race detector.
+		// even though a strictly newer snapshot matches no schema.
 		fixture := protectionFixture{
 			datasets: []map[string]any{protectionDatasetRowFixture("tank/data", "FILESYSTEM", 1024)},
 			replications: []map[string]any{
 				protectionReplicaWithSchema(1, oversized),
-				protectionReplicaWithSchema(2, oversized),
+				protectionReplicaWithSchema(2, oversized+"x"),
 			},
 			snapshots: []map[string]any{
 				protectionSnapshotRow("tank/data", protectionAutoName(protectionTestNow.Add(-fiveHours)),
@@ -2536,7 +2565,7 @@ func TestProtectionReport_SchemaCompileErrors(t *testing.T) {
 			},
 		}
 
-		row := protectionOnlyRow(t, fixture)
+		row := protectionOnlyRowLocal(t, fixture)
 		want := protectionAutoName(protectionTestNow.Add(-fiveHours))
 		if row.NewestSnapshot != want {
 			t.Errorf("newest_snapshot = %q, want %q", row.NewestSnapshot, want)
