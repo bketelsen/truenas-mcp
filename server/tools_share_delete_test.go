@@ -438,10 +438,13 @@ func TestShareDelete_WireInitializeNotificationSkipped(t *testing.T) {
 		t.Fatalf("injected frames = %q, want exactly the list-changed notification", injected)
 	}
 	skipped := wire.skippedFrames()
-	// The comparison is exact and ordered: any unexpected SDK notification on
-	// the wire is skipped by the reply matcher and lands here as an extra skip
-	// record, so a regression that makes the SDK emit another frame fails this
-	// check instead of passing silently.
+	// The comparison is exact and ordered and covers every frame the reader
+	// skipped while waiting for the initialize reply: any unexpected SDK
+	// notification on the wire is skipped by the reply matcher and lands here
+	// as an extra skip record, so a regression that makes the SDK emit another
+	// frame fails this check instead of passing silently. The read boundary
+	// for the tool-call reply is tested separately in
+	// TestShareDelete_WireCallReplyMatchedAfterInjectedFrames.
 	want := []shareDeleteWireSkip{{
 		Skipped: shareDeleteWireFrame{Method: "notifications/tools/list_changed"},
 		Pending: shareDeleteWireFrame{Method: "initialize", ID: "1"},
