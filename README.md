@@ -12,9 +12,8 @@ the appliance exist only with `--enable-writes` or
 `TRUENAS_ENABLE_WRITES=true`, so a plain `serve` cannot create, change or
 delete anything.
 
-**Status:** under active development. The
-[latest release](https://github.com/bketelsen/truenas-mcp/releases/latest) is
-the newest tagged build; the
+**Status:** under active development. For versioned packages, see the
+[latest release](https://github.com/bketelsen/truenas-mcp/releases/latest). The
 [dev release](https://github.com/bketelsen/truenas-mcp/releases/tag/dev) is
 the development prerelease. The appliance must run TrueNAS SCALE Goldeye
 (25.10) or later.
