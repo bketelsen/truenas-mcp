@@ -18,7 +18,7 @@ Docs are split by the question they answer:
 - [0002 — Agent-portable instruction surface](adr/0002-agent-portable-instruction-surface.md)
 - [0003 — Verify gate, risk paths and corrections](adr/0003-verify-gate-risk-paths-and-corrections.md)
 - [0004 — Read-only by default](adr/0004-read-only-by-default.md) — the
-  original decision; its tool counts are those at acceptance. The current
+  original decision and its historical tool counts. The current
   registration rule is in [design/overview.md](design/overview.md#read-only-mode)
   and the current inventory in [specs/tools.md](specs/tools.md).
 - [0005 — Use the official MCP Go SDK](adr/0005-use-the-official-mcp-go-sdk.md)

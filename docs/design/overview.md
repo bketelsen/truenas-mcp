@@ -193,13 +193,13 @@ Why each part exists:
 ### Read-Only Mode
 
 Read-only mode is the default, and the rule is the one recorded in
-[ADR-0004](../adr/0004-read-only-by-default.md). A plain `truenas-mcp serve`
-registers the read-only Tools. An explicit `--enable-writes` or
-`TRUENAS_ENABLE_WRITES=true` adds the write Tools and keeps the read-only
-Tools registered. Without that opt-in, a write Tool cannot be listed or
-called: it is absent from `tools/list`, and a `tools/call` for it fails. The
-current inventory, Tool by Tool and with its registration mode, is the
-canonical [tool catalog](../specs/tools.md).
+[ADR-0004](../adr/0004-read-only-by-default.md). Running `truenas-mcp serve`
+without enabling writes registers the read-only Tools. An explicit
+`--enable-writes` or `TRUENAS_ENABLE_WRITES=true` adds the write Tools and
+keeps the read-only Tools registered. Without that opt-in, a write Tool
+cannot be listed or called: it is absent from `tools/list`, and a
+`tools/call` for it fails. The current inventory, Tool by Tool and with its
+registration mode, is the canonical [tool catalog](../specs/tools.md).
 
 `TRUENAS_ENABLE_WRITES` is parsed with `envBool`, so common true values (`1`, `true`, `yes`, `on`) opt in and common false values (`0`, `false`, `no`, `off`) keep the default read-only behavior.
 
