@@ -399,7 +399,7 @@ func TestProtectionReport_RepeatedNamingSchemas(t *testing.T) {
 			t.Errorf("%s: newest_snapshot = %q, want %q", row.Name, row.NewestSnapshot, want[row.Name])
 		}
 		if row.NewestAgeHours == nil || *row.NewestAgeHours != 10 {
-			t.Errorf("%s: newest_age_hours = %v, want 10", row.Name, row.NewestAgeHours)
+			t.Errorf("%s: newest_age_hours = %s, want 10", row.Name, ageHoursString(row.NewestAgeHours))
 		}
 	}
 
@@ -411,15 +411,8 @@ func TestProtectionReport_RepeatedNamingSchemas(t *testing.T) {
 	classify := func(rows []protectionDatasetJSON) map[string]string {
 		out := make(map[string]string, len(rows))
 		for _, row := range rows {
-			age, maxAge := "nil", "nil"
-			if row.NewestAgeHours != nil {
-				age = strconv.FormatFloat(*row.NewestAgeHours, 'f', -1, 64)
-			}
-			if row.MaxAgeHours != nil {
-				maxAge = strconv.FormatFloat(*row.MaxAgeHours, 'f', -1, 64)
-			}
 			out[row.Name] = fmt.Sprintf("newest=%s age=%s max_age=%s flags=%v replicas=%v",
-				row.NewestSnapshot, age, maxAge, row.Flags, row.ReplicaOf)
+				row.NewestSnapshot, ageHoursString(row.NewestAgeHours), ageHoursString(row.MaxAgeHours), row.Flags, row.ReplicaOf)
 		}
 		return out
 	}
@@ -462,7 +455,7 @@ func TestProtectionReport_RepeatedEmptyNamingSchemas(t *testing.T) {
 		t.Errorf("newest_snapshot = %q, want the default-schema snapshot %q", row.NewestSnapshot, want)
 	}
 	if row.NewestAgeHours == nil || *row.NewestAgeHours != 1 {
-		t.Errorf("newest_age_hours = %v, want 1", row.NewestAgeHours)
+		t.Errorf("newest_age_hours = %s, want 1", ageHoursString(row.NewestAgeHours))
 	}
 }
 
@@ -1073,7 +1066,7 @@ func assertProtectionReport(t *testing.T, text string) {
 		t.Errorf("fast/configs newest_snapshot = %q", configs.NewestSnapshot)
 	}
 	if configs.NewestAgeHours == nil || *configs.NewestAgeHours != 1 {
-		t.Errorf("fast/configs newest_age_hours = %v, want 1", configs.NewestAgeHours)
+		t.Errorf("fast/configs newest_age_hours = %s, want 1", ageHoursString(configs.NewestAgeHours))
 	}
 	if configs.MaxAgeHours == nil || *configs.MaxAgeHours != 48 {
 		t.Errorf("fast/configs max_age_hours = %v, want 48", configs.MaxAgeHours)
@@ -1083,7 +1076,7 @@ func assertProtectionReport(t *testing.T, text string) {
 	}
 	life := byName["slow/life"]
 	if life.NewestAgeHours == nil || *life.NewestAgeHours != 120 {
-		t.Errorf("slow/life newest_age_hours = %v, want 120", life.NewestAgeHours)
+		t.Errorf("slow/life newest_age_hours = %s, want 120", ageHoursString(life.NewestAgeHours))
 	}
 	if life.MaxAgeHours == nil || *life.MaxAgeHours != 48 {
 		t.Errorf("slow/life max_age_hours = %v, want 48", life.MaxAgeHours)
@@ -1553,7 +1546,7 @@ func TestProtectionReport_StaleThreshold(t *testing.T) {
 			}
 			// The shown values are rounded; the flag must not use them.
 			if row.NewestAgeHours == nil || *row.NewestAgeHours != tc.wantAgeHours {
-				t.Errorf("newest_age_hours = %v, want %v", row.NewestAgeHours, tc.wantAgeHours)
+				t.Errorf("newest_age_hours = %s, want %v", ageHoursString(row.NewestAgeHours), tc.wantAgeHours)
 			}
 			if row.MaxAgeHours == nil || *row.MaxAgeHours != tc.wantMaxHours {
 				t.Errorf("max_age_hours = %v, want %v", row.MaxAgeHours, tc.wantMaxHours)
@@ -1759,7 +1752,7 @@ func TestProtectionReport_NewestSnapshot(t *testing.T) {
 		t.Errorf("newest_snapshot = %q, want %q", row.NewestSnapshot, want)
 	}
 	if row.NewestAgeHours == nil || *row.NewestAgeHours != 1 {
-		t.Errorf("newest_age_hours = %v, want 1", row.NewestAgeHours)
+		t.Errorf("newest_age_hours = %s, want 1", ageHoursString(row.NewestAgeHours))
 	}
 	if len(row.Flags) != 0 {
 		t.Errorf("flags = %v, want none", row.Flags)
@@ -2560,7 +2553,7 @@ func TestProtectionReport_SchemaCompileErrors(t *testing.T) {
 				t.Errorf("newest_snapshot = %q, want %q", row.NewestSnapshot, tc.wantSnapshot)
 			}
 			if row.NewestAgeHours == nil || *row.NewestAgeHours != tc.wantAge {
-				t.Errorf("newest_age_hours = %v, want %g", row.NewestAgeHours, tc.wantAge)
+				t.Errorf("newest_age_hours = %s, want %g", ageHoursString(row.NewestAgeHours), tc.wantAge)
 			}
 			if len(row.ReplicaOf) != 2 {
 				t.Errorf("replica_of = %v, want the two replications", row.ReplicaOf)
