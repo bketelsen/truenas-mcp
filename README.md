@@ -15,7 +15,7 @@ delete anything.
 **Status:** under active development. For versioned packages, see the
 [latest release](https://github.com/bketelsen/truenas-mcp/releases/latest). The
 [dev release](https://github.com/bketelsen/truenas-mcp/releases/tag/dev) is
-the development prerelease. The appliance must run TrueNAS SCALE Goldeye
+the development pre-release. The appliance must run TrueNAS SCALE Goldeye
 (25.10) or later.
 
 **Documentation:** [bketelsen.github.io/truenas-mcp](https://bketelsen.github.io/truenas-mcp/)
