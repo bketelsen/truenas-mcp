@@ -192,7 +192,14 @@ Why each part exists:
 
 ### Read-Only Mode
 
-Read-only mode is the default. The Server always registers 24 read-only Tools; write mode adds 20 Tools. Unless writes are explicitly enabled with `--enable-writes` or `TRUENAS_ENABLE_WRITES=true`, mutating tools (create, delete, start, stop, restart, dismiss, update, app delete) are never registered. AI clients cannot see or invoke them.
+Read-only mode is the default, and the rule is the one recorded in
+[ADR-0004](../adr/0004-read-only-by-default.md). A plain `truenas-mcp serve`
+registers the read-only Tools. An explicit `--enable-writes` or
+`TRUENAS_ENABLE_WRITES=true` adds the write Tools and keeps the read-only
+Tools registered. Without that opt-in, a write Tool cannot be listed or
+called: it is absent from `tools/list`, and a `tools/call` for it fails. The
+current inventory, Tool by Tool and with its registration mode, is the
+canonical [tool catalog](../specs/tools.md).
 
 `TRUENAS_ENABLE_WRITES` is parsed with `envBool`, so common true values (`1`, `true`, `yes`, `on`) opt in and common false values (`0`, `false`, `no`, `off`) keep the default read-only behavior.
 
