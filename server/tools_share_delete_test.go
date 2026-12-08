@@ -438,12 +438,11 @@ func TestShareDelete_WireInitializeNotificationSkipped(t *testing.T) {
 		t.Fatalf("injected frames = %q, want exactly the list-changed notification", injected)
 	}
 	skipped := wire.skippedFrames()
-	// The comparison is exact and ordered: the expected list is the only set
-	// of skip records the reader may have produced while reading before the
-	// initialize reply (request id 1). Frames skipped while waiting for the
-	// tool-call reply (request id 2) are checked by
-	// TestShareDelete_WireCallReplyMatchedAfterInjectedFrames, whose expected
-	// list also includes the initialize record.
+	// The expected list contains exactly the skip records before the
+	// initialize reply (request id 1), in order. In
+	// TestShareDelete_WireCallReplyMatchedAfterInjectedFrames, the expected
+	// list begins with the initialize record, followed by the skip records
+	// for the tool-call reply (request id 2).
 	want := []shareDeleteWireSkip{{
 		Skipped: shareDeleteWireFrame{Method: "notifications/tools/list_changed"},
 		Pending: shareDeleteWireFrame{Method: "initialize", ID: "1"},
