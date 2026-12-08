@@ -2444,20 +2444,6 @@ func TestLoadProtectionInputsErrors(t *testing.T) {
 	}
 }
 
-// protectionOversizedRepeats is the number of %Y directives that makes a
-// naming schema too large for Go's regexp: every %Y adds a four-digit repeat
-// to the pattern, and at this fixed count the compiled program passes the
-// parser's size limit, so namingSchemaRegexp returns an error. The count sits
-// above the observed threshold of about 838,000 repeats.
-const protectionOversizedRepeats = 900_000
-
-// protectionOversizedSchema is a nonempty naming schema that cannot compile.
-// The report echoes a snapshot task's schema but not a replication's, so the
-// fixtures below put it on replications to stay under the report size limit.
-func protectionOversizedSchema() string {
-	return strings.Repeat("%Y", protectionOversizedRepeats)
-}
-
 // protectionReplicaWithSchema is a LOCAL PUSH replication onto tank/data whose
 // naming schema is the given one. It names no periodic task, so it covers the
 // replica without setting a freshness threshold.
@@ -2468,129 +2454,120 @@ func protectionReplicaWithSchema(id int, schema string) map[string]any {
 	return row
 }
 
-// protectionOnlyRowLocal runs the report logic on one fixture without the MCP
-// transport and returns its only row: the same build and render the tool
-// handler runs, so its error handling and report output are unchanged, but the
-// oversized schema's compile is not bounded by the mocked client's 5-second
-// call deadline.
-func protectionOnlyRowLocal(t *testing.T, fixture protectionFixture) protectionDatasetJSON {
-	t.Helper()
-	report, err := buildProtectionReport(fixture.mock(t), &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{}})
-	if err != nil {
-		t.Fatalf("buildProtectionReport: %v", err)
-	}
-	text, err := renderProtectionReport(report)
-	if err != nil {
-		t.Fatalf("renderProtectionReport: %v", err)
-	}
-	got := decodeProtectionReport(t, text)
-	if len(got.Datasets) != 1 {
-		t.Fatalf("%d rows, want 1: %+v", len(got.Datasets), got.Datasets)
-	}
-	return got.Datasets[0]
-}
-
-// TestProtectionReport_SchemaCompileErrors checks the report when a naming
-// schema fails to compile. A schema that fails is skipped: it must not abort
-// the matcher build and must not leave a nil matcher behind, and when every
-// supplied nonempty schema fails, the default auto- naming still names the
-// periodic snapshots.
+// TestProtectionReport_SchemaCompileErrors checks that a failed naming schema
+// leaves no matcher behind, that a valid matcher survives in either order,
+// and that the default naming is used when all supplied schemas fail.
 func TestProtectionReport_SchemaCompileErrors(t *testing.T) {
 	fixProtectionNow(t, protectionTestNow)
 
-	// Direct fixture check: the schema is nonempty and namingSchemaRegexp
-	// really fails on it, so the cases below test what they claim. The regexp
-	// error quotes the whole pattern, so the failure is checked by code and
-	// never printed.
-	oversized := protectionOversizedSchema()
-	if oversized == "" {
-		t.Fatal("the oversized naming schema is empty")
-	}
+	// A long literal exceeds Go's regexp program size limit without creating
+	// a separate parse node per character. A short run of %Y directs Go's
+	// parser to track the program size before expanding the literal.
+	oversized := strings.Repeat("x", 3_400_000) + strings.Repeat("%Y", 16)
 	if _, err := namingSchemaRegexp(oversized); err == nil {
-		t.Fatal("namingSchemaRegexp compiled the oversized schema; the cases below prove nothing")
+		t.Fatal("namingSchemaRegexp compiled the oversized schema")
 	} else {
+		// The error quotes the entire schema, so check its code without
+		// printing its text.
 		var syntaxErr *syntax.Error
 		if !errors.As(err, &syntaxErr) || syntaxErr.Code != syntax.ErrLarge {
 			t.Fatalf("namingSchemaRegexp failed with an unexpected error: %T", err)
 		}
 	}
 
-	// The valid schema differs from the default auto- naming, and the decoy
-	// matches only the default: a regression that drops the valid matcher
-	// after a compile error and selects the fallback picks the decoy and
-	// fails the mixed case on the expected name.
 	const replicaSchema = "replica-%Y-%m-%d_%H-%M"
-	replicaName := func(at time.Time) string { return "replica-" + at.Format("2006-01-02_15-04") }
+	replicaAt := protectionTestNow.Add(-3 * time.Hour)
+	replicaName := "replica-" + replicaAt.Format("2006-01-02_15-04")
+	autoAt := protectionTestNow.Add(-30 * time.Minute)
+	defaultAt := protectionTestNow.Add(-5 * time.Hour)
+	defaultName := protectionAutoName(defaultAt)
+	const dataset = "tank/data"
 
-	threeHours, thirtyMinutes := 3*time.Hour, 30*time.Minute
-	fiveHours, fiveMinutes := 5*time.Hour, 5*time.Minute
+	// The newer auto snapshot exposes an unwanted fallback in both mixed
+	// cases. The newer manual snapshot exposes an overly broad fallback.
+	mixedSnapshots := []map[string]any{
+		protectionSnapshotRow(dataset, replicaName, replicaAt),
+		protectionSnapshotRow(dataset, protectionAutoName(autoAt), autoAt),
+	}
+	validTask := protectionTask(1, "tank/source", false, nil, "0", "0", true, "FINISHED")
+	validTask["naming_schema"] = replicaSchema
+	invalidTask := protectionTask(1, "tank/source", false, nil, "0", "0", true, "FINISHED")
+	invalidTask["naming_schema"] = oversized
 
-	t.Run("invalid schema first, valid schema still matches", func(t *testing.T) {
-		// The invalid schema is the first one the matcher build sees: a
-		// regression that aborts on the first compile error would lose the
-		// valid matcher too and report no snapshot at all.
-		fixture := protectionFixture{
-			datasets: []map[string]any{protectionDatasetRowFixture("tank/data", "FILESYSTEM", 1024)},
+	cases := []struct {
+		name         string
+		tasks        []map[string]any
+		replications []map[string]any
+		snapshots    []map[string]any
+		wantSnapshot string
+		wantAge      float64
+	}{
+		{
+			name: "invalid replication schema before valid replication schema",
 			replications: []map[string]any{
 				protectionReplicaWithSchema(1, oversized),
 				protectionReplicaWithSchema(2, replicaSchema),
 			},
-			snapshots: []map[string]any{
-				protectionSnapshotRow("tank/data", replicaName(protectionTestNow.Add(-threeHours)),
-					protectionTestNow.Add(-threeHours)),
-				// Strictly newer, and it matches only the default auto- naming.
-				protectionSnapshotRow("tank/data", protectionAutoName(protectionTestNow.Add(-thirtyMinutes)),
-					protectionTestNow.Add(-thirtyMinutes)),
-			},
-		}
-
-		row := protectionOnlyRowLocal(t, fixture)
-		want := replicaName(protectionTestNow.Add(-threeHours))
-		if row.NewestSnapshot != want {
-			t.Errorf("newest_snapshot = %q, want %q", row.NewestSnapshot, want)
-		}
-		if row.NewestAgeHours == nil || *row.NewestAgeHours != 3 {
-			t.Errorf("newest_age_hours = %v, want 3", row.NewestAgeHours)
-		}
-		if len(row.ReplicaOf) != 2 {
-			t.Errorf("replica_of = %v, want the two replications", row.ReplicaOf)
-		}
-		if len(row.Flags) != 0 {
-			t.Errorf("flags = %v, want none", row.Flags)
-		}
-	})
-
-	t.Run("all schemas fail, the default naming applies", func(t *testing.T) {
-		// Every supplied nonempty schema fails to compile, so the default
-		// auto- naming applies: the auto- snapshot is the newest periodic one
-		// even though a strictly newer snapshot matches no schema.
-		fixture := protectionFixture{
-			datasets: []map[string]any{protectionDatasetRowFixture("tank/data", "FILESYSTEM", 1024)},
+			snapshots:    mixedSnapshots,
+			wantSnapshot: replicaName,
+			wantAge:      3,
+		},
+		{
+			name:  "valid snapshot task schema before invalid replication schema",
+			tasks: []map[string]any{validTask},
 			replications: []map[string]any{
 				protectionReplicaWithSchema(1, oversized),
-				protectionReplicaWithSchema(2, oversized+"x"),
+				protectionReplicaWithSchema(2, ""),
+			},
+			snapshots:    mixedSnapshots,
+			wantSnapshot: replicaName,
+			wantAge:      3,
+		},
+		{
+			name:  "all schemas fail, the default naming applies",
+			tasks: []map[string]any{invalidTask},
+			replications: []map[string]any{
+				protectionReplicaWithSchema(1, oversized+"x"),
+				protectionReplicaWithSchema(2, ""),
 			},
 			snapshots: []map[string]any{
-				protectionSnapshotRow("tank/data", protectionAutoName(protectionTestNow.Add(-fiveHours)),
-					protectionTestNow.Add(-fiveHours)),
-				// Strictly newer, and it matches no schema, not even the default.
-				protectionSnapshotRow("tank/data", "manual-2026-11-20_11-55", protectionTestNow.Add(-fiveMinutes)),
+				protectionSnapshotRow(dataset, defaultName, defaultAt),
+				protectionSnapshotRow(dataset, "manual-2026-11-20_11-55", protectionTestNow.Add(-5*time.Minute)),
 			},
-		}
-
-		row := protectionOnlyRowLocal(t, fixture)
-		want := protectionAutoName(protectionTestNow.Add(-fiveHours))
-		if row.NewestSnapshot != want {
-			t.Errorf("newest_snapshot = %q, want %q", row.NewestSnapshot, want)
-		}
-		if row.NewestAgeHours == nil || *row.NewestAgeHours != 5 {
-			t.Errorf("newest_age_hours = %v, want 5", row.NewestAgeHours)
-		}
-		if len(row.ReplicaOf) != 2 {
-			t.Errorf("replica_of = %v, want the two replications", row.ReplicaOf)
-		}
-		if len(row.Flags) != 0 {
-			t.Errorf("flags = %v, want none", row.Flags)
-		}
-	})
+			wantSnapshot: defaultName,
+			wantAge:      5,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := protectionFixture{
+				datasets:     []map[string]any{protectionDatasetRowFixture(dataset, "FILESYSTEM", 1024)},
+				tasks:        tc.tasks,
+				replications: tc.replications,
+				snapshots:    tc.snapshots,
+			}
+			// Assert on the built report before rendering, which echoes the
+			// snapshot task schema and would truncate the oversized fixture.
+			report, err := buildProtectionReport(fixture.mock(t), &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{}})
+			if err != nil {
+				t.Fatalf("buildProtectionReport: %v", err)
+			}
+			if len(report.Datasets) != 1 {
+				t.Fatalf("%d dataset rows, want 1", len(report.Datasets))
+			}
+			row := report.Datasets[0]
+			if row.NewestSnapshot != tc.wantSnapshot {
+				t.Errorf("newest_snapshot = %q, want %q", row.NewestSnapshot, tc.wantSnapshot)
+			}
+			if row.NewestAgeHours == nil || *row.NewestAgeHours != tc.wantAge {
+				t.Errorf("newest_age_hours = %v, want %g", row.NewestAgeHours, tc.wantAge)
+			}
+			if len(row.ReplicaOf) != 2 {
+				t.Errorf("replica_of = %v, want the two replications", row.ReplicaOf)
+			}
+			if len(row.Flags) != 0 {
+				t.Errorf("flags = %v, want none", row.Flags)
+			}
+		})
+	}
 }
