@@ -2502,22 +2502,39 @@ func protectionReplicaWithSchema(id int, schema string) map[string]any {
 
 // TestProtectionReport_SchemaCompileErrors checks that a failed naming schema
 // leaves no matcher behind, that a valid matcher survives in either order,
-// and that the default naming is used when all supplied schemas fail.
+// and that the default naming is used when all supplied schemas fail. A
+// replication-only fixture additionally checks the rendered report: it stays
+// whole because a replication's schema is never echoed.
 func TestProtectionReport_SchemaCompileErrors(t *testing.T) {
 	fixProtectionNow(t, protectionTestNow)
 
-	// A long literal exceeds Go's regexp program size limit without creating
-	// a separate parse node per character. A short run of %Y directs Go's
-	// parser to track the program size before expanding the literal.
+	// Size budget, checked against the Go pinned by go.mod (1.26.1) in
+	// regexp/syntax/parse.go: maxSize = 128 << 20 / instSize with
+	// instSize = 5*8 = 40, so a program holds at most 3,355,443 Insts. The
+	// parser counts one Inst per literal rune, 4 per %Y directive (the
+	// \d{4} it expands to) and 1 each for the ^ and $ anchors. The schema
+	// below is 3,400,000 literal characters plus 16 %Y directives:
+	// 3,400,000 + 16*4 + 2 = 3,400,066 Insts, 44,623 over the limit. The
+	// largest schema that still compiles with the same directive suffix has
+	// 3,355,377 literal characters (exactly 3,355,443 Insts), so the fixture
+	// clears the failing threshold by 44,623 characters of checked headroom.
+	// The %Y run is not decoration: while literals merge into one string
+	// node the parser reuses their nodes, so without any repeat it never
+	// starts size accounting and a 3,400,000-rune literal alone compiles.
 	oversized := strings.Repeat("x", 3_400_000) + strings.Repeat("%Y", 16)
-	if _, err := namingSchemaRegexp(oversized); err == nil {
-		t.Fatal("namingSchemaRegexp compiled the oversized schema")
-	} else {
-		// The error quotes the entire schema, so check its code without
-		// printing its text.
-		var syntaxErr *syntax.Error
-		if !errors.As(err, &syntaxErr) || syntaxErr.Code != syntax.ErrLarge {
-			t.Fatalf("namingSchemaRegexp failed with an unexpected error: %T", err)
+	// oversizedAlt is a second distinct oversized schema, one Inst larger for
+	// the same arithmetic reason, used by the all-fail case below.
+	oversizedAlt := oversized + "x"
+	// The regexp error quotes the entire schema, so each failure is checked
+	// by code and the oversized text is never formatted.
+	for _, schema := range []string{oversized, oversizedAlt} {
+		if _, err := namingSchemaRegexp(schema); err == nil {
+			t.Fatal("namingSchemaRegexp compiled an oversized schema")
+		} else {
+			var syntaxErr *syntax.Error
+			if !errors.As(err, &syntaxErr) || syntaxErr.Code != syntax.ErrLarge {
+				t.Fatalf("namingSchemaRegexp failed with an unexpected error: %T", err)
+			}
 		}
 	}
 
@@ -2528,6 +2545,27 @@ func TestProtectionReport_SchemaCompileErrors(t *testing.T) {
 	defaultAt := protectionTestNow.Add(-5 * time.Hour)
 	defaultName := protectionAutoName(defaultAt)
 	const dataset = "tank/data"
+
+	// Direct matcher-list check on synthetic inputs: a schema that fails to
+	// compile must be skipped whole, so a regression that appends the failed
+	// compile's nil result fails here with a label instead of panicking in
+	// report analysis below. Only one oversized schema is compiled here; the
+	// cases below already exercise the second one.
+	matchers := protectionPeriodicMatchers(
+		[]protectionSnapshotTask{{ID: 1, Enabled: true, NamingSchema: oversized}},
+		[]protectionReplication{{ID: 2, Enabled: true, NamingSchemas: []string{replicaSchema}}},
+	)
+	if len(matchers) != 1 {
+		t.Fatalf("protectionPeriodicMatchers kept %d matchers, want only the valid schema", len(matchers))
+	}
+	for i, re := range matchers {
+		if re == nil {
+			t.Fatalf("matcher %d is nil", i)
+		}
+	}
+	if !matchers[0].MatchString(replicaName) {
+		t.Error("the surviving matcher does not match the replica snapshot name")
+	}
 
 	// The newer auto snapshot exposes an unwanted fallback in both mixed
 	// cases. The newer manual snapshot exposes an overly broad fallback.
@@ -2547,6 +2585,9 @@ func TestProtectionReport_SchemaCompileErrors(t *testing.T) {
 		snapshots    []map[string]any
 		wantSnapshot string
 		wantAge      float64
+		// renderOK marks the cases with no snapshot task, where nothing in
+		// the report echoes an oversized schema and the whole report fits.
+		renderOK bool
 	}{
 		{
 			name: "invalid replication schema before valid replication schema",
@@ -2557,6 +2598,7 @@ func TestProtectionReport_SchemaCompileErrors(t *testing.T) {
 			snapshots:    mixedSnapshots,
 			wantSnapshot: replicaName,
 			wantAge:      3,
+			renderOK:     true,
 		},
 		{
 			name:  "valid snapshot task schema before invalid replication schema",
@@ -2573,7 +2615,7 @@ func TestProtectionReport_SchemaCompileErrors(t *testing.T) {
 			name:  "all schemas fail, the default naming applies",
 			tasks: []map[string]any{invalidTask},
 			replications: []map[string]any{
-				protectionReplicaWithSchema(1, oversized+"x"),
+				protectionReplicaWithSchema(1, oversizedAlt),
 				protectionReplicaWithSchema(2, ""),
 			},
 			snapshots: []map[string]any{
@@ -2613,6 +2655,25 @@ func TestProtectionReport_SchemaCompileErrors(t *testing.T) {
 			}
 			if len(row.Flags) != 0 {
 				t.Errorf("flags = %v, want none", row.Flags)
+			}
+			if tc.renderOK {
+				// No task echoes a schema in this case, so the rendering
+				// must come out whole and still name the expected snapshot,
+				// while the oversized replication schema never reaches the
+				// text at all.
+				text, err := renderProtectionReport(report)
+				if err != nil {
+					t.Fatalf("renderProtectionReport: %v", err)
+				}
+				if strings.Contains(text, `"truncated"`) {
+					t.Errorf("rendered report carries a truncated marker, want the whole report")
+				}
+				if !strings.Contains(text, tc.wantSnapshot) {
+					t.Errorf("rendered report does not name the expected snapshot %q", tc.wantSnapshot)
+				}
+				if strings.Contains(text, "xxxxx") {
+					t.Error("the rendered report echoes the oversized schema")
+				}
 			}
 		})
 	}
