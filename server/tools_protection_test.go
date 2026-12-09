@@ -597,6 +597,59 @@ func TestProtectionDatasetsFromRows(t *testing.T) {
 	}
 }
 
+// TestProtectionDatasetsFromRows_FirstSeenAndMalformedChildren pins the walk
+// details the report depends on: a name keeps the values of its first row, a
+// duplicate parent still has its children visited, a child seen before a later
+// root of the same name keeps its values, and a malformed child entry is
+// skipped without dropping the valid children around it.
+func TestProtectionDatasetsFromRows_FirstSeenAndMalformedChildren(t *testing.T) {
+	rows := []map[string]any{
+		{
+			"name": "tank", "type": "FILESYSTEM",
+			"usedbydataset": map[string]any{"parsed": 10.0},
+			"children": []any{
+				"not-a-row",
+				nil,
+				7.0,
+				map[string]any{"name": 5},
+				map[string]any{"id": "tank/byid"},
+				map[string]any{"name": "tank/kid", "type": "VOLUME"},
+				map[string]any{"name": "tank/pre", "type": "VOLUME"},
+				map[string]any{"children": map[string]any{"name": "tank/not-a-list"}},
+			},
+		},
+		{
+			"name": "tank", "type": "VOLUME",
+			"usedbydataset": map[string]any{"parsed": 20.0},
+			"children": []any{
+				map[string]any{"name": "tank/late", "type": "VOLUME"},
+			},
+		},
+		{
+			"name": "tank/pre", "type": "FILESYSTEM",
+			"usedbydataset": map[string]any{"parsed": 55.0},
+		},
+		{
+			"type": "FILESYSTEM",
+			"children": []any{
+				map[string]any{"name": "tank/orphan/kid"},
+			},
+		},
+	}
+
+	want := []protectionDataset{
+		{Name: "tank", Type: "FILESYSTEM", Used: 10, HasUsed: true},
+		{Name: "tank/byid"},
+		{Name: "tank/kid", Type: "VOLUME"},
+		{Name: "tank/late", Type: "VOLUME"},
+		{Name: "tank/orphan/kid"},
+		{Name: "tank/pre", Type: "VOLUME"},
+	}
+	if got := protectionDatasetsFromRows(rows); !reflect.DeepEqual(got, want) {
+		t.Errorf("rows = %+v, want %+v", got, want)
+	}
+}
+
 // --- end-to-end fixtures -------------------------------------------------
 
 // protectionFixture is the middleware answer a test feeds the tool.

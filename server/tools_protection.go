@@ -1129,33 +1129,31 @@ func protectionDatasetsFromRows(rows []map[string]any) []protectionDataset {
 	out := []protectionDataset{}
 	seen := map[string]bool{}
 
-	var walk func(rows []map[string]any)
-	walk = func(rows []map[string]any) {
-		for _, row := range rows {
-			name := protectionString(row["name"])
-			if name == "" {
-				name = protectionString(row["id"])
+	var walk func(row map[string]any)
+	walk = func(row map[string]any) {
+		name := protectionString(row["name"])
+		if name == "" {
+			name = protectionString(row["id"])
+		}
+		if name != "" && !seen[name] {
+			seen[name] = true
+			dataset := protectionDataset{Name: name, Type: protectionString(row["type"])}
+			dataset.Used, dataset.HasUsed = protectionParsedNumber(row["usedbydataset"])
+			out = append(out, dataset)
+		}
+		children, ok := row["children"].([]any)
+		if !ok {
+			return
+		}
+		for _, child := range children {
+			if m, ok := child.(map[string]any); ok {
+				walk(m)
 			}
-			if name != "" && !seen[name] {
-				seen[name] = true
-				dataset := protectionDataset{Name: name, Type: protectionString(row["type"])}
-				dataset.Used, dataset.HasUsed = protectionParsedNumber(row["usedbydataset"])
-				out = append(out, dataset)
-			}
-			children, ok := row["children"].([]any)
-			if !ok {
-				continue
-			}
-			nested := make([]map[string]any, 0, len(children))
-			for _, child := range children {
-				if m, ok := child.(map[string]any); ok {
-					nested = append(nested, m)
-				}
-			}
-			walk(nested)
 		}
 	}
-	walk(rows)
+	for _, row := range rows {
+		walk(row)
+	}
 
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
