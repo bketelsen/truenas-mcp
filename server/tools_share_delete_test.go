@@ -439,7 +439,7 @@ func TestShareDelete_WireInitializeNotificationSkipped(t *testing.T) {
 	}
 	skipped := wire.skippedFrames()
 	// The expected list contains exactly the skip records before the
-	// initialize reply (request id 1), in order.
+	// initialize reply (request ID 1), in order.
 	// TestShareDelete_WireCallReplyMatchedAfterInjectedFrames checks the skip
 	// records before the tool-call reply (request ID 2). Its expected list
 	// starts with the initialize record, followed by the tool-call records.
