@@ -359,7 +359,7 @@ GitHub Actions workflow `.github/workflows/ci.yml` (named `CI`) runs on push to 
 
 | Job | What it does |
 |-----|-------------|
-| `lint` | Installs the `golangci-lint` pinned in `mise.toml`/`mise.lock` via `jdx/mise-action`, then runs `make lint` (the pin guard `make lint-version-check`, then `golangci-lint run`) |
+| `lint` | Installs the `golangci-lint` pinned in `mise.toml`/`mise.lock` via `jdx/mise-action`, then runs `make lint` (the pin guard `make lint-version-check` — exact pin, and the linter binary must be built with a Go on `go.mod`'s language line (`major.minor`) or newer, failing closed on malformed or unverifiable build metadata — then `golangci-lint run`) |
 | `verify` | Installs the pinned `node` and `golangci-lint` via `jdx/mise-action`, runs `make verify` (`go mod tidy -diff`, `go vet`, `scripts/check-gofmt.sh` (fails on a gofmt error or an empty file list) and `scripts/check-gofmt_test.sh`, the pinned `golangci-lint`, `node scripts/check-template.mjs` and `node --test test/*.test.mjs`, then the unit tests), then `scripts/check-corrections.mjs --base <PR base>` (checkout with `fetch-depth: 0`), the same command as the first line of the `ci` recipe |
 | `test` | `make test` (`-race -count=1`) |
 | `build` | `make build` matrix: linux/amd64, linux/arm64, darwin/arm64, windows/amd64 |

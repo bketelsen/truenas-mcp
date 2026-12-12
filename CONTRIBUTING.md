@@ -56,7 +56,7 @@ renamed, only an empty `promoted_to` filled). Each part runs as a job of
 `ci.yml`: `Lint` (`make lint`), `Verify` (`make verify`), `Tests` (`make test`)
 and `Build`. `make help` lists every target.
 
-`make lint` refuses to run unless the installed `golangci-lint` matches the pin in `mise.toml`, so local results match CI. Bump the pin in `mise.toml` in its own commit and run `mise install` to refresh `mise.lock`.
+`make lint` refuses to run unless the installed `golangci-lint` matches the pin in `mise.toml`, so local results match CI. The guard also requires the linter binary to have been built with a Go on `go.mod`'s `go` line language line (`major.minor`) or newer — a patch release within the same line is fine — and refuses when that build metadata is missing or malformed. The application build and the security scan keep the full patch requirement of `go.mod`; only the linter comparison works on the language line (core ADR-0043, like `frostyard/std` and `frostyard/frostui`). Bump the pin in `mise.toml` in its own commit and run `mise install` to refresh `mise.lock`.
 
 For first contact with a real TrueNAS system, use the read-only guide:
 
