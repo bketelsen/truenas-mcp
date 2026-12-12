@@ -19,10 +19,14 @@ GOFMT := gofmt
 # --short`, which prints the bare "MAJOR.MINOR.PATCH".
 GOLANGCI_LINT_VERSION := $(strip $(shell sed -n 's/^golangci-lint = "\(.*\)"/\1/p' mise.toml))
 # The Go release this module is built with, from go.mod's go line — the only
-# Go pin (mise reads the same line). golangci-lint must be built with a Go at
-# least this new, or its embedded gofmt and typechecker disagree with the
-# toolchain.
-GO_VERSION := $(strip $(shell sed -n 's/^go \(.*\)/\1/p' go.mod))
+# Go pin (mise reads the same line). golangci-lint must be built with a Go on
+# this language line (MAJOR.MINOR) or newer, or its embedded gofmt and
+# typechecker disagree with the toolchain; a patch release changes neither,
+# so the patch is not compared here (core ADR-0043, like frostyard/std and
+# frostyard/frostui). The application build and the security scan keep the
+# full patch requirement of go.mod. An unreadable go line fails the gate.
+GO_VERSION := $(strip $(shell sed -n 's/^go \([0-9][0-9.]*\)[[:space:]]*$$/\1/p' go.mod))
+GO_LANGUAGE := $(strip $(shell printf '%s\n' "$(GO_VERSION)" | grep -Ex '[0-9]+\.[0-9]+(\.[0-9]+)?' | cut -d. -f1,2))
 GOFILES    := $(shell find . -type f -name '*.go' -not -path "./vendor/*")
 # The major version of the Node on PATH (mise.toml pins it), checked by
 # make verify-template. ADR-0003 keeps the template gate free of any package
@@ -67,9 +71,10 @@ lint:
 		exit 1; \
 	fi
 
-## lint-version-check: Fail unless the installed golangci-lint is the mise.toml pin and was built with a Go no older than go.mod's go line
+## lint-version-check: Fail unless the installed golangci-lint is the mise.toml pin and was built with a Go on go.mod's language line (major.minor) or newer; malformed or unverifiable build metadata fails closed
 lint-version-check:
 	@test -n "$(GOLANGCI_LINT_VERSION)" || { echo "mise.toml pins no golangci-lint"; exit 1; }
+	@test -n "$(GO_LANGUAGE)" || { echo "go.mod has no readable go line (go MAJOR.MINOR.PATCH, the only Go pin; core ADR-0043)"; exit 1; }
 	@installed="$$(golangci-lint version --short 2>/dev/null)" || { \
 		echo "golangci-lint $(GOLANGCI_LINT_VERSION) is required (not installed; run: mise install)"; exit 1; }; \
 	if [ "$$installed" != "$(GOLANGCI_LINT_VERSION)" ]; then \
@@ -77,8 +82,13 @@ lint-version-check:
 		exit 1; \
 	fi; \
 	built="$$(golangci-lint version 2>/dev/null | sed -n 's/.*built with go\([0-9.]*\).*/\1/p')"; \
-	if [ -n "$$built" ] && [ "$$(printf '%s\n%s\n' "$(GO_VERSION)" "$$built" | sort -V | head -1)" != "$(GO_VERSION)" ]; then \
-		echo "golangci-lint $(GOLANGCI_LINT_VERSION) was built with go$$built, older than go.mod's go$(GO_VERSION): bump golangci-lint first"; \
+	if ! printf '%s\n' "$$built" | grep -Eq '^[0-9]+\.[0-9]+(\.[0-9]+)?$$'; then \
+		echo "golangci-lint $(GOLANGCI_LINT_VERSION) build metadata is malformed or unverifiable (expected \"built with goMAJOR.MINOR[.PATCH]\", found: $${built:-nothing}); refusing to lint"; \
+		exit 1; \
+	fi; \
+	builtlang="$$(printf '%s\n' "$$built" | cut -d. -f1,2)"; \
+	if [ "$$(printf '%s\n%s\n' "$(GO_LANGUAGE)" "$$builtlang" | sort -V | head -1)" != "$(GO_LANGUAGE)" ]; then \
+		echo "golangci-lint $(GOLANGCI_LINT_VERSION) was built with go$$built, older than go.mod's language line go$(GO_LANGUAGE): bump golangci-lint first"; \
 		exit 1; \
 	fi
 
