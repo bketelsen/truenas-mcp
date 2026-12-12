@@ -392,7 +392,7 @@ func TestProtectionReport_RepeatedNamingSchemas(t *testing.T) {
 		"tank/c": "keep-2026",
 	}
 	if len(got.Datasets) != len(want) {
-		t.Fatalf("%d rows, want %d: %+v", len(got.Datasets), len(want), got.Datasets)
+		t.Fatalf("%d rows, want %d:%s", len(got.Datasets), len(want), protectionRowsString(got.Datasets))
 	}
 	for _, row := range got.Datasets {
 		if row.NewestSnapshot != want[row.Name] {
@@ -466,6 +466,25 @@ func ageHoursString(v *float64) string {
 		return "nil"
 	}
 	return strconv.FormatFloat(*v, 'f', -1, 64)
+}
+
+// protectionRowsString renders dataset rows for a failure message. The row
+// ages are pointers, so %+v dumps an address instead of the age a reader needs;
+// this keeps every row's name and classification and prints the ages as
+// numbers, or nil when the report omitted them.
+func protectionRowsString(rows []protectionDatasetJSON) string {
+	if len(rows) == 0 {
+		return " no rows"
+	}
+	var b strings.Builder
+	for i, row := range rows {
+		fmt.Fprintf(&b, "\n  row %d %s: type %q, newest_snapshot %q, newest_age_hours %s, max_age_hours %s, used_by_dataset %q, snapshot_tasks %v, excluded_by %v, replication_tasks %v, replica_of %v, flags %v",
+			i, row.Name, row.Type, row.NewestSnapshot,
+			ageHoursString(row.NewestAgeHours), ageHoursString(row.MaxAgeHours),
+			row.UsedByDataset, row.SnapshotTasks, row.ExcludedBy,
+			row.ReplicationTasks, row.ReplicaOf, row.Flags)
+	}
+	return b.String()
 }
 
 // TestProtectionReport_UTF8NamingSchema checks that a naming schema with a
@@ -1076,7 +1095,7 @@ func assertProtectionReport(t *testing.T, text string) {
 	}
 
 	if len(got.Datasets) != len(wantRows) {
-		t.Fatalf("%d dataset rows, want %d: %+v", len(got.Datasets), len(wantRows), got.Datasets)
+		t.Fatalf("%d dataset rows, want %d:%s", len(got.Datasets), len(wantRows), protectionRowsString(got.Datasets))
 	}
 	for i, want := range wantRows {
 		row := got.Datasets[i]
@@ -1122,7 +1141,7 @@ func assertProtectionReport(t *testing.T, text string) {
 		t.Errorf("fast/configs newest_age_hours = %s, want 1", ageHoursString(configs.NewestAgeHours))
 	}
 	if configs.MaxAgeHours == nil || *configs.MaxAgeHours != 48 {
-		t.Errorf("fast/configs max_age_hours = %v, want 48", configs.MaxAgeHours)
+		t.Errorf("fast/configs max_age_hours = %s, want 48", ageHoursString(configs.MaxAgeHours))
 	}
 	if configs.UsedByDataset != "1.0 MiB" {
 		t.Errorf("fast/configs used_by_dataset = %q, want 1.0 MiB", configs.UsedByDataset)
@@ -1132,7 +1151,7 @@ func assertProtectionReport(t *testing.T, text string) {
 		t.Errorf("slow/life newest_age_hours = %s, want 120", ageHoursString(life.NewestAgeHours))
 	}
 	if life.MaxAgeHours == nil || *life.MaxAgeHours != 48 {
-		t.Errorf("slow/life max_age_hours = %v, want 48", life.MaxAgeHours)
+		t.Errorf("slow/life max_age_hours = %s, want 48", ageHoursString(life.MaxAgeHours))
 	}
 
 	// Task rows: sorted by id, the disabled task kept, no schedule echoed.
@@ -1602,7 +1621,7 @@ func TestProtectionReport_StaleThreshold(t *testing.T) {
 				t.Errorf("newest_age_hours = %s, want %v", ageHoursString(row.NewestAgeHours), tc.wantAgeHours)
 			}
 			if row.MaxAgeHours == nil || *row.MaxAgeHours != tc.wantMaxHours {
-				t.Errorf("max_age_hours = %v, want %v", row.MaxAgeHours, tc.wantMaxHours)
+				t.Errorf("max_age_hours = %s, want %v", ageHoursString(row.MaxAgeHours), tc.wantMaxHours)
 			}
 		})
 	}
@@ -1787,7 +1806,7 @@ func protectionOnlyRow(t *testing.T, fixture protectionFixture) protectionDatase
 	t.Helper()
 	got := protectionReportOf(t, fixture)
 	if len(got.Datasets) != 1 {
-		t.Fatalf("%d rows, want 1: %+v", len(got.Datasets), got.Datasets)
+		t.Fatalf("%d rows, want 1:%s", len(got.Datasets), protectionRowsString(got.Datasets))
 	}
 	return got.Datasets[0]
 }
@@ -1868,7 +1887,7 @@ func TestProtectionReport_MaxAgeRules(t *testing.T) {
 
 			report := protectionReportOf(t, fixture)
 			if len(report.Datasets) != 1 {
-				t.Fatalf("%d rows, want 1: %+v", len(report.Datasets), report.Datasets)
+				t.Fatalf("%d rows, want 1:%s", len(report.Datasets), protectionRowsString(report.Datasets))
 			}
 			row := report.Datasets[0]
 			if !slices.Equal(row.SnapshotTasks, []int{1, 2}) {
@@ -1999,7 +2018,7 @@ func TestProtectionReport_ReplicationRules(t *testing.T) {
 		// The threshold of a replica comes from the replication's periodic task
 		// (task 3, hourly), not from a covering snapshot task.
 		if restored.MaxAgeHours == nil || *restored.MaxAgeHours != 2 {
-			t.Errorf("tank/restored max_age_hours = %v, want 2", restored.MaxAgeHours)
+			t.Errorf("tank/restored max_age_hours = %s, want 2", ageHoursString(restored.MaxAgeHours))
 		}
 		if len(restored.Flags) != 0 {
 			t.Errorf("tank/restored flags = %v, want none", restored.Flags)
