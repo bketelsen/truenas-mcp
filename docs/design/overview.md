@@ -81,14 +81,15 @@ main.go                  Entry point — uses Charm fang CLI framework
 
 ### Key Dependencies
 
-| Dependency | Version | Purpose |
-|-----------|---------|---------|
-| Go | 1.27.5 | Language version (from `go.mod`) |
-| `github.com/modelcontextprotocol/go-sdk` | v1.4.0 | MCP protocol implementation |
-| `charm.land/fang/v2` | v2.0.1 | CLI framework (Cobra wrapper) |
-| `github.com/spf13/cobra` | v1.10.2 | CLI command structure |
-| `github.com/truenas/api_client_golang` | v0.0.0-20250820 | TrueNAS WebSocket JSON-RPC client |
-| `go.yaml.in/yaml/v3` | v3.0.4 | Parse and canonically render a custom app's compose file |
+See [`go.mod`](../../go.mod) for the required Go version and the module versions.
+
+| Dependency | Purpose |
+|------------|---------|
+| `github.com/modelcontextprotocol/go-sdk` | MCP protocol implementation |
+| `charm.land/fang/v2` | CLI framework (Cobra wrapper) |
+| `github.com/spf13/cobra` | CLI command structure |
+| `github.com/truenas/api_client_golang` | TrueNAS WebSocket JSON-RPC client |
+| `go.yaml.in/yaml/v3` | Parse and canonically render a custom app's compose file |
 
 ## Key Patterns
 
@@ -145,7 +146,10 @@ and its rules are in [plans/2026-11-02-protection-report.md](../plans/2026-11-02
 
 Each tool is defined inline with `s.AddTool(&mcp.Tool{...}, handlerFunc)`. The handler uses typed accessors from `server/params.go` to read MCP arguments, calls the TrueNAS API, and returns pretty-printed JSON.
 
-Every tool also sets `Annotations: &mcp.ToolAnnotations{...}` (go-sdk v1.4.0 field types: `ReadOnlyHint bool`, `DestructiveHint *bool`, `IdempotentHint bool`, `OpenWorldHint *bool`, `Title string`; the pointers use Go 1.26 `new(false)` / `new(true)`). Rules, enforced by `server/annotations_test.go`:
+Every tool also sets `Annotations: &mcp.ToolAnnotations{...}`. The MCP Go SDK
+defines `ReadOnlyHint` and `IdempotentHint` as `bool`, `DestructiveHint`
+and `OpenWorldHint` as `*bool`, and `Title` as `string`.
+`server/annotations_test.go` enforces these rules:
 - `Title` is always set, and `OpenWorldHint` is always `new(false)` — the only world is the one appliance.
 - Tools registered in read-only mode set `ReadOnlyHint: true`.
 - Write tools set `ReadOnlyHint: false` and an explicit `DestructiveHint` (the MCP default when omitted is true). `true` means the call can lose data or settings or is hard to undo (deletes, `truenas_app_configure`, `truenas_app_compose_update`, `truenas_app_delete`, `truenas_app_update`, `truenas_app_update_all`, `truenas_snapshot_task_create`, `truenas_snapshot_task_run`, `truenas_replication_task_create`); `false` means additive or recoverable.
