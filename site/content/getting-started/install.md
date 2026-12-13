@@ -11,7 +11,7 @@ release or from source.
   against the roles of the user that owns the key, so give that user only the
   roles you need.
 - An MCP client that starts servers over stdio, such as Claude Code.
-- Go 1.26 or later, only to build from source.
+- Go 1.27.5 or later, only to build from source.
 
 ## Install from a release
 

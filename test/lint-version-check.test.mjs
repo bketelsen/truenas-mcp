@@ -92,13 +92,13 @@ test("accepts the committed pins with a linter built on the go line", () => {
   assert.equal(result.status, 0, result.output);
 });
 
-test("accepts the current main pairing: 2.13.1 built with go1.27.0 against go 1.26.1", () => {
+test("accepts the previous Go 1.26 pairing: 2.13.1 built with go1.27.0 against go 1.26.1", () => {
   const fixtureDir = fixture({ goLine: "1.26.1", lintPin: "2.13.1" });
   const result = run(fixtureDir, { short: "2.13.1", long: longLine("2.13.1", "1.27.0") });
   assert.equal(result.status, 0, result.output);
 });
 
-test("accepts the intended pair: 2.16.0 built with go1.27.4 against go 1.27.5", () => {
+test("accepts the current pin pair: 2.16.0 built with go1.27.4 against go 1.27.5", () => {
   const fixtureDir = fixture({ goLine: "1.27.5", lintPin: "2.16.0" });
   const result = run(fixtureDir, { short: "2.16.0", long: longLine("2.16.0", "1.27.4") });
   assert.equal(result.status, 0, result.output);

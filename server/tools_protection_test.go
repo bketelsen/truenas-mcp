@@ -2527,7 +2527,7 @@ func protectionReplicaWithSchema(id int, schema string) map[string]any {
 func TestProtectionReport_SchemaCompileErrors(t *testing.T) {
 	fixProtectionNow(t, protectionTestNow)
 
-	// Size budget, checked against the Go pinned by go.mod (1.26.1) in
+	// Size budget, checked against the Go pinned by go.mod (1.27.5) in
 	// regexp/syntax/parse.go: maxSize = 128 << 20 / instSize with
 	// instSize = 5*8 = 40, so a program holds at most 3,355,443 Insts. The
 	// parser counts one Inst per literal rune, 4 per %Y directive (the

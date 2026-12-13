@@ -83,7 +83,7 @@ main.go                  Entry point — uses Charm fang CLI framework
 
 | Dependency | Version | Purpose |
 |-----------|---------|---------|
-| Go | 1.26.1 | Language version (from `go.mod`) |
+| Go | 1.27.5 | Language version (from `go.mod`) |
 | `github.com/modelcontextprotocol/go-sdk` | v1.4.0 | MCP protocol implementation |
 | `charm.land/fang/v2` | v2.0.1 | CLI framework (Cobra wrapper) |
 | `github.com/spf13/cobra` | v1.10.2 | CLI command structure |
