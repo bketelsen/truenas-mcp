@@ -5,7 +5,7 @@ checks a pull request must pass.
 
 ## Toolchain
 
-- Go, at the release in the `go` line of `go.mod` (1.26 or later).
+- Go, at the release in the `go` line of `go.mod` (1.27.5 or later).
 - [mise](https://mise.jdx.dev/), for the pinned `golangci-lint` and Node.js.
   Run `mise install` in the clone.
 - Node.js 22 or later, for the template checks.

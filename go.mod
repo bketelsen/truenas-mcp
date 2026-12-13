@@ -1,6 +1,6 @@
 module truenas-mcp
 
-go 1.26.1
+go 1.27.5
 
 require (
 	charm.land/fang/v2 v2.0.1

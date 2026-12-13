@@ -16,7 +16,7 @@ instruction file, and `CLAUDE.md`, `GEMINI.md`, `.cursorrules` and
 
 Requirements:
 
-- Go 1.26+ (the version in `go.mod`)
+- Go 1.27.5 or later (the version in `go.mod`)
 - [mise](https://mise.jdx.dev) to install the pinned `golangci-lint` and Node.js 22+ from `mise.toml`
 - [svu](https://github.com/caarlos0/svu) and [GoReleaser Pro](https://goreleaser.com/pro) only if you cut releases
 
