@@ -100,7 +100,7 @@ What does not belong here: API keys, NAS hostnames and any NAS-private data
 (dataset names with client data, serial numbers, screenshots of the appliance)
 — not in code, tests, fixtures, docs or commit messages.
 
-Releases and dependencies:
+## Releases and dependencies
 
 - **Tag format:** `v1.2.3`, the stable series is `v0.x`.
   `dev` is the rolling pre-release tag from `snapshot.yml`; skip it in release
@@ -108,12 +108,20 @@ Releases and dependencies:
 - **How a release starts:** a tag push runs `.github/workflows/release.yml`
   (workflow `goreleaser`, GoReleaser Pro with `.goreleaser.yaml`, then the
   build-provenance attestation). `make bump` makes and pushes the tag.
+- **Publishing from main:** `snapshot.yml` republishes the rolling `dev`
+  pre-release after successful CI on `main`. On pushes to `main`,
+  `site.yml` deploys the docs site when `site/**`, `Makefile` or
+  `.github/workflows/site.yml` changes.
 - **Who tags:** the repository owner. Agents never run `make bump`, never tag,
   push a tag or publish a release.
 - **Version rule:** `svu next` (Conventional Commits since the last `v*` tag);
   there is no `.svu.yml`.
-- **Internal dependencies:** none. `go.mod` has no `github.com/frostyard/...` or
-  `github.com/bketelsen/...` module. Tool pins live in `mise.toml` and
+- **Internal dependencies:** `go.mod` has no `github.com/frostyard/...` or
+  `github.com/bketelsen/...` module. `.github/workflows/risk-paths.yml`
+  pins the `frostyard/core` reusable `pr-triage` workflow by commit SHA.
+  `scripts/check-template.mjs` checks the SHA-256 pins of the two scripts
+  copied from core, `scripts/lib/risk-paths.mjs` and
+  `scripts/check-corrections.mjs`. Tool pins live in `mise.toml` and
   `mise.lock` (`golangci-lint`, `node`) and in `go.mod` (Go). The Go version is
   read from `go.mod`; the Makefile reads the `golangci-lint` pin from
   `mise.toml`.
